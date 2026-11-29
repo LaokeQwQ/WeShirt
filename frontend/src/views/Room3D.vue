@@ -150,6 +150,7 @@ import CareRecord from '../components/CareRecord.vue'
 import MachineFeedback from '../components/MachineFeedback.vue'
 import { availableRoomHeight } from '../room/panelViewport'
 import { loadBoard } from '../boardQuery'
+import { taskQuery, taskSessionKey } from '../taskQuery'
 import { useDormStore } from '../stores/dorm'
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js'
 import { api } from '../api'
@@ -417,6 +418,7 @@ async function submitRegistration(kind) {
   if (submitting.value) return
   if (kind === 'dryer' && registrationMode.value === 'duration') clampDry()
   if (!selected.value?.machineId) { showToast('机位尚未绑定，请联系管理员'); return }
+  const session = taskSessionKey(userStore)
   submitting.value = true
   try {
     registrationBody(registrationState(kind))
@@ -427,6 +429,8 @@ async function submitRegistration(kind) {
       onChanged: () => showToast('机器或填写内容已变化，请检查后重新确认'),
     })
     if (result.status !== 'submitted') return
+    taskQuery.invalidate(session)
+    if (disposed || session !== taskSessionKey(userStore)) return
     showToast({ message: '已登记，提醒计时已保存', className: 'user-action-feedback' })
     noteText.value = ''
     useDisinfectant.value = false; selfCleaned.value = false
