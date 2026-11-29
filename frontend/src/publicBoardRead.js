@@ -1,0 +1,101 @@
+import { publicBoardReadUrl } from '../../packages/core/public-board-url.js'
+import { readStreamBytes } from '../../packages/core/stream-bytes.js'
+
+const STORAGE_KEY = 'ws_public_board_read'
+const CONFIG_TTL_MS = 30 * 60_000
+const BOARD_MAX_AGE_MS = 75_000
+const BOARD_MAX_BYTES = 2 * 1024 * 1024
+const RETRY_DELAY_MS = 5_000
+
+function cachedEndpoint(getStorage, now) {
+  try {
+    const saved = JSON.parse(getStorage()?.getItem(STORAGE_KEY) || 'null')
+    const elapsed = now() - saved?.savedAt
+    if (Number.isFinite(saved?.savedAt) && elapsed >= 0 && elapsed < CONFIG_TTL_MS) return publicBoardReadUrl(saved.url)
+  } catch { /* Storage may be unavailable in embedded browsers. */ }
+  return ''
+}
+
+function isFreshBoard(data, dorm) {
+  const { board, freshness } = data || {}
+  if (board?.dormBuilding !== dorm || !Array.isArray(board.floors) ||
+      !board.floors.every(floor => Array.isArray(floor?.machines) && floor.machines.every(machine => machine?.dormBuilding === dorm)) ||
+      board.floors.reduce((count, floor) => count + floor.machines.length, 0) !== board.total ||
+      freshness?.stale !== false || freshness.syncFailed !== false || freshness.updatedAt !== board.updatedAt ||
+      typeof freshness.updatedAt !== 'string' || typeof freshness.serverNow !== 'string') return false
+
+  // Compare timestamps from the same service clock, independent of device clock skew.
+  const age = Date.parse(freshness.serverNow) - Date.parse(freshness.updatedAt)
+  return age >= 0 && age <= BOARD_MAX_AGE_MS && freshness.ageSeconds === Math.floor(age / 1000)
+}
+
+export function createPublicBoardReader({
+  fetchImpl = (...args) => globalThis.fetch(...args),
+  getStorage = () => typeof window !== 'undefined' ? window.localStorage : undefined,
+  timeoutMs = 1250,
+  now = Date.now,
+} = {}) {
+  let endpoint = cachedEndpoint(getStorage, now)
+  let retryAt = 0, revision = 0
+
+  function configure(value) {
+    const next = publicBoardReadUrl(value)
+    if (next !== endpoint) {
+      endpoint = next
+      retryAt = 0
+      revision++
+    }
+    try {
+      const storage = getStorage()
+      if (next) storage?.setItem(STORAGE_KEY, JSON.stringify({ url: next, savedAt: now() }))
+      else storage?.removeItem(STORAGE_KEY)
+    } catch { /* The current tab can use the discovered endpoint without storage. */ }
+  }
+
+  async function read(dorm) {
+    if (!endpoint || now() < retryAt || !/^[a-z][a-z0-9_-]{0,31}$/.test(dorm)) return null
+    const url = `${endpoint}?route=machines&dorm=${dorm}`
+    const current = revision
+    const controller = new AbortController()
+    const backOff = () => { if (current === revision) retryAt = now() + RETRY_DELAY_MS }
+    let timer
+    const deadline = new Promise(resolve => {
+      timer = setTimeout(() => {
+        controller.abort()
+        backOff()
+        resolve(null)
+      }, timeoutMs)
+    })
+
+    async function request() {
+      let response
+      try {
+        response = await fetchImpl(url, {
+          method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store',
+          redirect: 'error', referrerPolicy: 'no-referrer', signal: controller.signal,
+        })
+      } catch {
+        if (!controller.signal.aborted) backOff()
+        return null
+      }
+
+      if (response.status !== 200 || !/^application\/json(?:\s*;|$)/i.test(response.headers.get('Content-Type') || '')) {
+        controller.abort()
+        return null
+      }
+      const bytes = await readStreamBytes(response.body, BOARD_MAX_BYTES)
+      const data = bytes?.length ? JSON.parse(new TextDecoder().decode(bytes)) : null
+      return isFreshBoard(data, dorm) ? data : null
+    }
+
+    try {
+      const data = await Promise.race([request(), deadline])
+      return current === revision && !controller.signal.aborted ? data : null
+    } catch { return null }
+    finally { clearTimeout(timer) }
+  }
+
+  return { configure, read }
+}
+
+export const publicBoardReader = createPublicBoardReader()

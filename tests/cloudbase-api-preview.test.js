@@ -89,6 +89,25 @@ test('production board mode disables all other preview routes and requires its s
   assert.equal((await handler(get(query))).statusCode, 200)
 })
 
+test('public board serves only a specified anonymous dorm and permits the configured browser origin', async () => {
+  const origin = 'https://laundry.example'
+  const { handler, calls } = fixture({ WESHIRT_PUBLIC_BOARD_ORIGIN: origin, WESHIRT_PREVIEW_PUBLIC_HEALTH: 'true' })
+  const valid = { route: 'machines', dorm: 'test' }
+  assert.equal((await handler(get(valid, { headers: { Origin: 'https://elsewhere.example' } }))).statusCode, 403)
+  assert.equal((await handler(get({ route: 'site' }, { headers: { Origin: origin } }))).statusCode, 404)
+  assert.equal((await handler(get({ ...valid, token: 'injected' }, { headers: { Origin: origin } }))).statusCode, 404)
+  assert.equal((await handler(get(valid, { httpMethod: 'POST', headers: { Origin: origin } }))).statusCode, 405)
+  assert.deepEqual(calls, [])
+  const native = await handler(get(valid, { headers: {} }))
+  assert.equal(native.statusCode, 200)
+  assert.equal(native.headers['Access-Control-Allow-Origin'], undefined)
+  const browser = await handler(get(valid, { headers: { Origin: origin } }))
+  assert.equal(browser.statusCode, 200)
+  assert.equal(browser.headers['Access-Control-Allow-Origin'], origin)
+  assert.equal(browser.headers['Access-Control-Allow-Credentials'], undefined)
+  assert.deepEqual(JSON.parse(browser.body).board, JSON.parse(native.body).board)
+})
+
 test('preview uses the public projection and strips caller credentials at the app boundary', async () => {
   const { handler, calls } = fixture()
   const site = await handler(get({ route: 'site' }, { headers: { ...headers, 'X-Admin-Token': 'admin', Cookie: 'secret=private' } }))

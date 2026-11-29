@@ -3,6 +3,7 @@ import { verifyRequestUser } from '../packages/core/auth.js'
 import { DORM_BUILDINGS } from '../packages/core/buildings.js'
 import { withOperationLock } from '../packages/core/operations.js'
 import { getUserIdentity } from '../packages/core/identity.js'
+import { publicBoardReadUrl } from '../packages/core/public-board-url.js'
 
 const SITE_KEY = 'meta:site'
 const ADMINS_KEY = 'meta:siteAdmins'
@@ -114,6 +115,7 @@ function validateCredentials(input) {
 }
 
 export function registerSiteRoutes(app, { store, env = {}, checkAdmin, checkSuperAdmin }) {
+  const boardUrl = publicBoardReadUrl(env.PUBLIC_BOARD_READ_URL)
   const access = (c) => siteAccess(c, { store, env, checkAdmin, checkSuperAdmin })
   const adminResult = async (permission) => {
     const [site, list, runtime] = await Promise.all([getSiteConfig(store), store.get(ADMINS_KEY, []), loadSiteRuntime(store, env)])
@@ -123,7 +125,7 @@ export function registerSiteRoutes(app, { store, env = {}, checkAdmin, checkSupe
     }))
     return { site, admins, credentials: credentialFlags(runtime), permissions: { superAdmin: permission.superAdmin, manageSite: permission.superAdmin || permission.role === 'admin', manageAdmins: permission.superAdmin, manageVolunteers: permission.superAdmin || permission.role === 'admin', manageCredentials: permission.superAdmin }, role: permission.role }
   }
-  app.get('/api/site', async () => json(publicSite(await getSiteConfig(store))))
+  app.get('/api/site', async () => json({ ...publicSite(await getSiteConfig(store)), ...(boardUrl ? { publicBoardReadUrl: boardUrl } : {}) }))
   app.get('/api/admin/site', async (c) => {
     const permission = await access(c)
     if (!permission.allowed) return apiErr('unauthorized', '需要管理员登录', 401)
