@@ -661,13 +661,28 @@ function makeFaucet({ axis = 'x', sign = 1, clickable = false } = {}) {
     g.add(m)
     return m
   }
-  addCyl(0.034, 0.034, 0.012, 0.006, 0, 0, axis === 'z' ? 'x' : 'z')
-  addCyl(0.015, 0.015, 0.055, 0.034, 0, 0, axis === 'z' ? 'x' : 'z')
-  addCyl(0.013, 0.013, 0.07, 0.062, -0.03, 0)
-  addBox(0.03, 0.012, 0.02, 0.07, -0.066, 0)
-  addCyl(0.011, 0.011, 0.03, 0.046, 0.02, 0)
-  addBox(0.006, 0.034, 0.006, 0.046, 0.038, 0, dark)
-  addBox(0.006, 0.006, 0.034, 0.046, 0.038, 0, dark)
+  const horizontal = axis === 'z' ? 'x' : 'z'
+  addCyl(.036, .036, .009, .005, 0, 0, horizontal)
+  addCyl(.014, .018, .053, .033, 0, 0, horizontal)
+  addCyl(.018, .018, .052, .059, -.012, 0)
+  if (clickable) {
+    addCyl(.008, .009, .023, .059, .024, 0)
+    addBox(.042, .009, .012, .059, .038, 0, dark)
+    addBox(.012, .009, .042, .059, .038, 0, dark)
+    addCyl(.012, .014, .056, .093, -.016, 0, horizontal)
+    addCyl(.014, .012, .035, .115, -.031, 0)
+    const opening = new THREE.Mesh(new THREE.CircleGeometry(.009, 12), dark)
+    opening.rotation.x = Math.PI / 2
+    opening.position.copy(along(.115 * sign, -.049, 0))
+    g.add(opening)
+  } else {
+    const blue = new THREE.MeshStandardMaterial({ color: 0x295a80, roughness: .55 })
+    addBox(.017, .012, .054, .059, .018, .02, blue)
+    const nut = new THREE.Mesh(new THREE.CylinderGeometry(.021,.021,.022,6), dark)
+    nut.position.copy(along(.059 * sign,-.044,0))
+    g.add(nut)
+    addCyl(.015,.013,.022,.059,-.065,0)
+  }
   return g
 }
 
@@ -1313,23 +1328,26 @@ function makeSocket(back, w, y, z) {
   dot.position.set(hx, y + 0.042, z)
   g.add(dot)
 
-  // 防溅翻盖：上沿铰链，透明盖罩住五孔，底沿略向外倾
-  const lidPivot = new THREE.Group()
-  lidPivot.position.set(back * (w - 0.046), y + 0.054, z)
-  const lid = new THREE.Mesh(
-    new THREE.BoxGeometry(0.014, 0.108, 0.115),
-    new THREE.MeshStandardMaterial({
-      color: 0x97b9cb,
-      transparent: true,
-      opacity: 0.55,
-      roughness: 0.18,
-      depthWrite: false
-    })
-  )
-  lid.position.y = -0.054
-  lidPivot.add(lid)
-  lidPivot.rotation.z = -0.14 * back
-  g.add(lidPivot)
+  const housing = new THREE.MeshStandardMaterial({ color: 0x65717a, roughness: .65 })
+  const rubber = new THREE.MeshStandardMaterial({ color: 0x30363a, roughness: .82 })
+  function box(depth, height, width, offset, dy, dz, material) {
+    const part = new THREE.Mesh(new THREE.BoxGeometry(depth, height, width), material)
+    part.position.set(back * (w - offset), y + dy, z + dz)
+    g.add(part)
+  }
+  for (const side of [-1, 1]) {
+    box(.052,.125,.009,.052,0,side * .058,housing)
+    box(.052,.009,.047,.052,-.06,side * .037,housing)
+  }
+  box(.052,.009,.123,.052,.06,0,housing)
+  box(.022,.036,.033,.054,-.02,0,rubber)
+  box(.015,.039,.014,.056,-.052,0,rubber)
+  const cover = new THREE.MeshStandardMaterial({
+    color: 0x8198a4, transparent: true, opacity: .71, roughness: .34, depthWrite: false
+  })
+  box(.009,.115,.116,.079,0,0,cover)
+  box(.016,.013,.079,.078,.061,0,housing)
+  box(.016,.013,.029,.081,-.056,0,housing)
   return g
 }
 
@@ -1351,7 +1369,7 @@ function buildBackUtility(group, facing, bodyH, isDryer) {
           [back * 0.32, bodyH * 0.82, -0.04],
           [back * (w * 0.55), bodyH * 0.7, -0.05],
           [back * (w - 0.14), 1.24, -0.06],
-          [back * (w - 0.045), 1.4, -0.06]
+          [back * (w - 0.056), 1.371, -0.06]
         ],
         0.008,
         0x16191f
@@ -1430,7 +1448,7 @@ function buildBackUtility(group, facing, bodyH, isDryer) {
   util.add(
     makeHose(
       [
-        [back * (w - 0.117), 1.375, -0.31],
+        [back * (w - 0.1005), 1.367, -0.31],
         [back * (w - 0.14), 1.16, -0.33],
         [back * (w - 0.16), 0.9, -0.34],
         [back * 0.5, 0.62, -0.17],
@@ -1468,7 +1486,7 @@ function buildBackUtility(group, facing, bodyH, isDryer) {
         [back * 0.32, bodyH * 0.8, 0.26],
         [back * (w * 0.55), bodyH * 0.68, 0.3],
         [back * (w - 0.14), 1.16, 0.33],
-        [back * (w - 0.045), 1.4, 0.34]
+        [back * (w - 0.056), 1.371, 0.34]
       ],
       0.008,
       0x16191f
@@ -2110,8 +2128,8 @@ function buildCorridorProps() {
     metalness: 0.15,
     depthWrite: false
   })
-  const spoutX = spareTap.position.x + 0.07 * spareTap.scale.x
-  const spoutY = spareTap.position.y - 0.072 * spareTap.scale.y
+  const spoutX = spareTap.position.x + 0.115 * spareTap.scale.x
+  const spoutY = spareTap.position.y - 0.049 * spareTap.scale.y
   const streamLen = spoutY - 0.02
   const stream = new THREE.Mesh(new THREE.CylinderGeometry(0.004, 0.007, streamLen, 8), streamMat)
   stream.position.set(spoutX, spoutY - streamLen / 2, 3.15)
