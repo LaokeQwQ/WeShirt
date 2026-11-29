@@ -585,6 +585,23 @@ function goList() {
 // ─────────────────────────────────────────────────────────────
 // 共享几何 / 材质缓存（性能：8 台机器复用同一批 geometry）
 // ─────────────────────────────────────────────────────────────
+function makeDrumLifter() {
+  // 截面的宽底贴筒壁，窄顶朝筒心。
+  const profile = new THREE.Shape()
+  profile.moveTo(-0.010, -0.012)
+  profile.lineTo(0.010, -0.012)
+  profile.lineTo(0.022, 0.012)
+  profile.lineTo(-0.022, 0.012)
+  profile.closePath()
+  const geometry = new THREE.ExtrudeGeometry(profile, {
+    depth: 0.178, bevelEnabled: true, bevelThickness: 0.004, bevelSize: 0.003, bevelSegments: 3
+  })
+  geometry.translate(0, 0, -0.089)
+  // 将拉伸轴放到桶深方向，截面高度指向径向。
+  geometry.rotateZ(Math.PI / 2)
+  geometry.rotateY(Math.PI / 2)
+  return geometry
+}
 const GEO = {
   body: new THREE.BoxGeometry(0.62, 0.95, 0.66),
   bodyDryer: new THREE.BoxGeometry(0.62, 1.02, 0.66),
@@ -597,7 +614,7 @@ const GEO = {
   ring: new THREE.TorusGeometry(0.238, 0.022, 12, 48),
   ringDryer: new THREE.TorusGeometry(0.263, 0.022, 12, 48),
   base: new THREE.BoxGeometry(0.72, 0.035, 0.76),
-  lifter: new THREE.CapsuleGeometry(0.018, 0.154, 4, 12).rotateZ(Math.PI / 2),
+  lifter: makeDrumLifter(),
   drumBase: new THREE.CylinderGeometry(0.19, 0.19, 0.012, 32),
   drumBaseDryer: new THREE.CylinderGeometry(0.214, 0.214, 0.012, 32),
   drumLip: new THREE.TorusGeometry(0.164, 0.01, 8, 32),
