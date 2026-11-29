@@ -1109,9 +1109,10 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
   const isPickupRequest = c => c.req.method === 'POST' && /^\/api\/tasks\/[^/]+\/take$/.test(c.req.path)
   const isRead = c => c.req.method === 'GET' || c.req.method === 'HEAD'
   const isBoardRead = c => isRead(c) && c.req.path === '/api/machines'
+  const isOccupancyRead = c => isRead(c) && c.req.path === '/api/occupancy'
   const isTaskRead = c => isRead(c) && c.req.path === '/api/tasks'
   const isCommunityRead = c => isRead(c) && c.req.path.startsWith('/api/messages')
-  const requestReadStore = c => isPickupRequest(c) || isTaskRead(c) || isBoardRead(c) || isCommunityRead(c) ? communitySnapshot(c,store).store : store
+  const requestReadStore = c => isPickupRequest(c) || isTaskRead(c) || isBoardRead(c) || isOccupancyRead(c) || isCommunityRead(c) ? communitySnapshot(c,store).store : store
   const authenticateRequest = async c => {
     const prepared = c.get('preparedReadUser')
     if (prepared) return prepared
@@ -1157,13 +1158,14 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
     [`machines:${building}`, null], ['meta:sync', {}], [`faults:${building}`, {}],
     [`mapping:${building}`, null], [`operations:health:${building}`, {}], [`occupancy:${building}`, {}],
   ]
-  // These requests only need site credentials when a background sync actually
-  // starts. Begin the display and policy reads together, then authorize the result.
+  // Begin display and policy reads together. Obtain any runtime credentials
+  // separately when background synchronization actually uses them.
   app.use('/api/*', async (c, next) => {
     const path = c.req.path
     const boardRead = isBoardRead(c)
+    const occupancyRead = isOccupancyRead(c)
     const chatRead = isRead(c) && (path === '/api/messages' || path === '/api/messages/channels')
-    if (!boardRead && !chatRead) return next()
+    if (!boardRead && !occupancyRead && !chatRead) return next()
     const uid = await bearerUser(c, baseEnv)
     const source = requestReadStore(c)
     const prepare = promise => { promise.catch(() => {}); return promise }
@@ -1187,15 +1189,22 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
         // the deployment's own partition before confirming a board exists.
         calibration: building === defaultBuilding ? prepare(readCalibrationSettings(store, building)) : null,
       })
+    } else if (occupancyRead) {
+      const building = c.req.query('building') || defaultBuilding
+      const snapshot = readMany(source, [[`occupancy:${building}`, {}], [`machines:${building}`, null], [`mapping:${building}`, null]])
+      c.set('preparedOccupancy', { building, snapshot: prepare(snapshot) })
     } else {
       prepare(source.get(`messages:${defaultBuilding}`, []))
+      if (path === '/api/messages/channels' && !uid && !c.req.header('x-admin-token') && !c.req.query('token')) {
+        prepare(source.get('community:avatar:public', null))
+      }
     }
     await next()
   })
   app.use('/api/*', async (c, next) => {
     const { method, path } = c.req
     const read = method === 'GET' || method === 'HEAD'
-    if (isPickupRequest(c) || isTaskRead(c) || isBoardRead(c) || isCommunityRead(c) || (read && staticRuntimeReads.has(path)) ||
+    if (isPickupRequest(c) || isTaskRead(c) || isBoardRead(c) || isOccupancyRead(c) || isCommunityRead(c) || (read && staticRuntimeReads.has(path)) ||
         (method === 'POST' && nativeAuthWrites.has(path)) ||
         ((read || method === 'PUT') && /^\/api\/mobile\/installations\/[^/]+$/.test(path))) return next()
     const site = getSiteConfig(store)
@@ -2348,35 +2357,39 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
   // 占用查询（公开读；昵称打码）：每台机器当前是谁在用、几分钟前登记的
   app.get('/api/occupancy', async (c) => {
     try {
-      const buildingId = c.req.query('building') || env.BUILDING_ID || 'b1'
-      const dorm=c.req.query('dorm')||''
-      if(dorm&&!normalizeDormBuilding(dorm,env.SITE_BUILDINGS))return apiErr('bad_param','住宿楼无效')
-      const [occ,entry,mapping]=await Promise.all([store.get(`occupancy:${buildingId}`, {}),store.get(`machines:${buildingId}`,null),store.get(`mapping:${buildingId}`,null)])
+      const { building: buildingId, snapshot } = c.get('preparedOccupancy')
+      const { buildings } = await c.get('preparedReadSite')
+      const dorm = c.req.query('dorm') || ''
+      if (dorm && !normalizeDormBuilding(dorm, buildings)) return apiErr('bad_param', '住宿楼无效')
+      const [occ, entry, mapping] = await snapshot
       const machines = new Map((entry?.board?.floors || []).flatMap(floor => floor.machines || []).map(machine => [String(machine.id), machine]))
-      const occMap = occ && typeof occ === 'object' ? { ...occ } : {}
       const now = Date.now()
       const snapshotAt = Date.parse(entry?.board?.updatedAt || '')
       const freshBoard = snapshotAt <= now + 30_000 && now - snapshotAt < 180_000 &&
         upstreamQueryFailure(entry?.board) === null
       const out = {}
       const machineFilter = c.req.query('machineId') || ''
-      const taskCache = new Map()
+      const candidates = []
       const removals = new Map()
-      for (const [machineId, o] of Object.entries(occMap)) {
+      for (const [machineId, o] of Object.entries(occ && typeof occ === 'object' ? occ : {})) {
         if (machineFilter && machineId !== machineFilter) continue
         const machine = machines.get(machineId)
-        const machineDorm = machine ? resolveMachineDorm(machine, mapping?.mapping || {}, env.SITE_BUILDINGS) : undefined
-        if(dorm&&machineDorm!==dorm||env.SITE_BUILDINGS.some(building=>building.code===machineDorm&&building.enabled===false))continue
+        const machineDorm = machine ? resolveMachineDorm(machine, mapping?.mapping || {}, buildings) : undefined
+        if ((dorm && machineDorm !== dorm) || buildings.some(building => building.code === machineDorm && building.enabled === false)) continue
         // 到点自动过期
         if (!o || !o.endAt || new Date(o.endAt).getTime() < now - DAY_MS) {
-          delete occMap[machineId]
           removals.set(machineId, o)
           continue
         }
-        if(!taskCache.has(o.userId))taskCache.set(o.userId,await store.get(`tasks:${o.userId}`,[]))
-        const tasks=taskCache.get(o.userId)
+        candidates.push({ machineId, machine, occupancy: o })
+      }
+      const ownerIds = [...new Set(candidates.map(({ occupancy }) => occupancy.userId))]
+      const ownerTasks = await readMany(store, ownerIds.map(id => [`tasks:${id}`, []]))
+      const tasksByOwner = new Map(ownerIds.map((id, index) => [id, ownerTasks[index]]))
+      for (const { machineId, machine, occupancy: o } of candidates) {
+        const tasks = tasksByOwner.get(o.userId)
         const task=(Array.isArray(tasks)?tasks:[]).find((t)=>t.id===o.taskId || (!o.taskId && t.machineId===machineId && t.startAt===o.startAt))
-        if(task?.done || task?.takenAt){delete occMap[machineId];removals.set(machineId,o);continue}
+        if (task?.done || task?.takenAt) { removals.set(machineId, o); continue }
         const idle = machine?.state === 'idle' && (machine.upstreamState || machine.state) === 'idle'
         const fresh = freshBoard && !machine?.health?.stale && !machine?.health?.suspectedFault && upstreamQueryFailure(machine) === null
         out[machineId] = {
@@ -2400,6 +2413,8 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
       })
       return json({ occupancy: out })
     } catch (e) {
+      recordRequestFailure(c, e)
+      if (e?.code === 'site_store_unavailable') return apiErr(e.code, '登记信息暂不可用，请稍后重试', 503)
       return apiErr('internal', '服务暂时不可用，请稍后重试', 500)
     }
   })

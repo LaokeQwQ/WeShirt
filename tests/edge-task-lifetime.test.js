@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createPagesHandler } from '../functions/api/[[default]].js'
+import { issueToken } from '../packages/core/auth.js'
 
 const storageEnv = {
   SITE_STORE_URL: 'https://storage.example/api/site-store',
@@ -8,11 +9,12 @@ const storageEnv = {
   HAIER_MODE: 'mock', BUILDING_ID: 'b1',
 }
 
-function createBridge(rows, beforeGet = async () => {}) {
+function createBridge(rows, beforeGet = async () => {}, observe = () => {}) {
   return createPagesHandler({ fetch: async (url, options) => {
     assert.equal(String(url), storageEnv.SITE_STORE_URL)
     assert.equal(new Headers(options.headers).get('authorization'), 'Bearer ' + storageEnv.SITE_STORE_SECRET)
     const { op, key, keys, value, prefix } = JSON.parse(options.body)
+    observe({ op, keys: keys || (key ? [key] : []) })
     const read = async key => {
       await beforeGet(key)
       return rows.has(key) ? { found: true, value: rows.get(key) } : { found: false }
@@ -35,6 +37,50 @@ function createBridge(rows, beforeGet = async () => {}) {
     return Response.json({ protocolVersion: 1, ok: true, result })
   } })
 }
+
+test('occupancy reads the current site and board in one call and batches only owners in the requested building', async () => {
+  const env = { ...storageEnv, AUTH_SECRET: 'occupancy-fixture-secret-at-least-32' }
+  const now = Date.now()
+  const endAt = new Date(now + 600_000).toISOString()
+  const startAt = new Date(now - 60_000).toISOString()
+  const machines = [['m1', 'guiyuan'], ['m2', 'guiyuan'], ['private', 'liuyuan']].map(([id, dormBuilding]) => ({ id, dormBuilding, state: 'occupied' }))
+  const occupancy = Object.fromEntries(machines.map(({ id }, index) => [id, { userId: `owner${index}`, taskId: id, endAt, startAt, nick: '测试用户' }]))
+  const rows = new Map([
+    ['meta:site', { buildings: [{ code: 'guiyuan', name: '测试楼' }, { code: 'liuyuan', name: '其他楼' }] }],
+    ['machines:b1', { board: { updatedAt: new Date(now).toISOString(), floors: [{ machines }] } }],
+    ['occupancy:b1', occupancy],
+    ['tasks:owner0', [{ id: 'm1', endAt, note: '公开备注' }]],
+    ['tasks:owner1', [{ id: 'm2', endAt, useDisinfectant: true }]],
+    ['user:viewer', { id: 'viewer', dormBuilding: 'guiyuan' }],
+    ['access:user:viewer', { permissions: { board: { view: true, viewBuildings: ['guiyuan'], operate: false, operateBuildings: [] } } }],
+  ])
+  const operations = []
+  const request = createBridge(rows, undefined, operation => operations.push(operation))
+  const get = (dorm, headers) => request({ env, request: new Request(`https://site.example/api/occupancy?dorm=${dorm}`, { headers }) })
+  const response = await get('guiyuan')
+  assert.equal(response.status, 200)
+  const { occupancy: visible } = await response.json()
+  assert.deepEqual(Object.keys(visible), ['m1', 'm2'])
+  assert.equal(visible.m1.care.note, '公开备注')
+  assert.equal(visible.m2.care.useDisinfectant, true)
+  assert.deepEqual(operations, [
+    { op: 'get_many', keys: ['meta:site', 'occupancy:b1', 'machines:b1', 'mapping:b1'] },
+    { op: 'get_many', keys: ['tasks:owner0', 'tasks:owner1'] },
+  ])
+  const authorization = 'Bearer ' + await issueToken('viewer', env.AUTH_SECRET)
+  assert.equal((await get('liuyuan', { authorization })).status, 403)
+})
+
+test('anonymous directory fetches its public avatar with the initial channel data', async () => {
+  const rows = new Map([['community:avatar:public', 'fixture-public-icon']])
+  const operations = []
+  const request = createBridge(rows, undefined, operation => operations.push(operation))
+  const response = await request({ env: storageEnv, request: new Request('https://site.example/api/messages/channels') })
+  assert.equal(response.status, 200)
+  const { channels } = await response.json()
+  assert.deepEqual(channels.map(channel => [channel.code, channel.avatarData]), [['public', 'fixture-public-icon']])
+  assert.deepEqual(operations, [{ op: 'get_many', keys: ['meta:site', 'messages:b1', 'community:avatar:public'] }])
+})
 
 test('Pages returns the existing public board while retaining unfinished sync in waitUntil', async () => {
   let release
