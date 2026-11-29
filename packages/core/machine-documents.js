@@ -80,6 +80,11 @@ async function snapshot(options){
 }
 export async function readMachineDocument(options){
   try{
+    if (options.readOnly) {
+      const { atomicStore } = context(options)
+      const row = await atomicStore.get(await documentKey(options.key))
+      return row ? decodeDocument(atomicStore, row.value, options.paged === true) : options.store.get(options.key, options.fallback)
+    }
     const value=await snapshot(options)
     if(value.row.value.renewAt<=(options.now??Date.now()))return (await updateMachineDocument(options,document=>({document}))).document
     return value.document

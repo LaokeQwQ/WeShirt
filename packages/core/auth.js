@@ -122,7 +122,7 @@ export function verifyRequestMobileAccess(c, service = c.get?.('mobileAuthServic
   if (!token) return null
   let verification = c.get?.('mobileAccessVerification')
   if (!verification) {
-    verification = Promise.resolve(service?.verifyAccessContext(token) || null)
+    verification = Promise.resolve(service?.verifyAccessContext(token, c.get?.('readMobileAccessProfile')) || null)
     c.set?.('mobileAccessVerification', verification)
   }
   return verification

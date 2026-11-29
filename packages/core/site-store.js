@@ -117,7 +117,30 @@ export function createRemoteSiteStore({ url, secret, fetch: fetcher = globalThis
       await new Promise(resolve => setTimeout(resolve, 100))
     }
   }
+  return createSiteStore(call)
+}
 
+/** Inside CloudBase, skip the public function gateway and use its service SDK. */
+export function createCloudBasePostgresSiteStore(rdb) {
+  if (typeof rdb?.rpc !== 'function') throw siteStoreUnavailable()
+  return createSiteStore(async ({ op, key, keys, value, prefix, after, limit, offset, digest, id, part, parts, text }) => {
+    const params = {
+      get: () => ({ p_key: key }), put: () => ({ p_key: key, p_value: value }), delete: () => ({ p_key: key }),
+      get_many: () => ({ p_keys: keys }), list_keys: () => ({ p_prefix: prefix, p_after: after, p_limit: limit }),
+      read_chunk: () => ({ p_key: key, p_offset: offset, p_digest: digest }),
+      stage: () => ({ p_id: id, p_part: part, p_text: text, p_import: false }),
+      commit: () => ({ p_id: id, p_parts: parts, p_key: key, p_import: false }),
+    }
+    try {
+      if (!Object.hasOwn(params, op)) throw siteStoreUnavailable()
+      const result = await rdb.rpc('weshirt_site_store_' + op, params[op]())
+      if (result?.error) throw siteStoreUnavailable()
+      return unwrap(result?.data)
+    } catch { throw siteStoreUnavailable() }
+  })
+}
+
+function createSiteStore(call) {
   async function readResult(key, first, { batch = false } = {}) {
     if (first?.found !== true) {
       if (first?.found === false) return first

@@ -11,12 +11,8 @@
     </van-nav-bar>
 
     <div ref="stageRef" class="stage" :class="{ 'has-panel': selected || facility }" tabindex="0" role="region" aria-label="3D洗衣房，数字1到7选择洗衣机，D后按1或2选择烘干机，左右箭头切换，Escape回全景" @keydown="onStageKeydown">
-      <div v-if="loading" class="stage-mask"><span class="spin"></span>加载中…</div>
-      <div v-else-if="error" class="stage-mask">
-        <p class="err-text">{{ error }}</p>
-        <van-button size="small" type="primary" @click="bootstrap(true)">重试</van-button>
-        <van-button size="small" plain @click="fallbackToList">使用2D看板</van-button>
-      </div>
+      <div v-if="loading" class="stage-mask" role="status"><span class="spin" aria-hidden="true"></span>正在准备场景…</div>
+      <div v-else-if="!boardReady && !dataError" class="room-data-loading" role="status">正在读取机器状态…</div>
 
       <div class="legend">
         <span><i class="dot idle"></i>空闲</span>
@@ -39,7 +35,7 @@
         </select>
       </label>
       <div class="machine-shortcuts" aria-label="快速选择机位">
-        <button v-for="slot in SLOTS" :key="slot.no" :aria-label="`${slot.no}号${slot.kind === 'dryer' ? '烘干机' : '洗衣机'}`" :aria-pressed="selected?.no === slot.no" @click="selectSlot(slot.no)">{{ slot.no }}</button>
+        <button v-for="slot in SLOTS" :key="slot.no" :aria-label="`${slot.no}号${slot.kind === 'dryer' ? '烘干机' : '洗衣机'}`" :aria-pressed="selected?.no === slot.no" :disabled="!boardReady" @click="selectSlot(slot.no)">{{ slot.no }}</button>
       </div>
     </div>
 
@@ -193,7 +189,7 @@ async function retrySync() {
 }
 watch(() => [userStore.isLoggedIn, dorm.code], () => nextTick(updateRoomViewport))
 const loading = ref(true)
-const error = ref('')
+const boardReady = ref(false)
 const staleMin = ref(null) // 看板数据过期多少分钟（≥3 才提示）
 const dataError = ref('')
 let boardClockOffset = 0
@@ -580,11 +576,6 @@ let prevT = 0
 
 function goBack() {
   router.push('/list')
-}
-
-function fallbackToList() {
-  roomTrack('room_interaction', { action: 'fallback' })
-  router.replace('/list')
 }
 
 function goList() {
@@ -2458,7 +2449,7 @@ function initThree() {
 
   timer = new THREE.Timer()
   timer.connect(document)
-  animate()
+  rafId = requestAnimationFrame(animate)
 
   // 交互
   renderer.domElement.addEventListener('pointerdown', onPointerDown)
@@ -2497,7 +2488,7 @@ function initThree() {
       rafAccMs = 0
       timer?.reset()
       prevT = timer?.getElapsed() || 0
-      if (!rafId) animate()
+      if (!rafId) rafId = requestAnimationFrame(animate)
     } else if (rafId) {
       cancelAnimationFrame(rafId)
       rafId = 0
@@ -2548,7 +2539,6 @@ function failScene(reason) {
   rafId = 0
   stopPoll()
   loading.value = false
-  error.value = '当前环境暂时无法显示3D，可重试或使用2D看板'
   signalRoomFailure(stageRef.value, reason)
 }
 
@@ -2619,11 +2609,10 @@ function animate(ts) {
     windowSashes.some((sash) => Math.abs(sash.group.rotation.y - sash.targetRot) > 0.004)
   const interval = Math.max(busy && !interacting && !pointerGesture.active ? busyMinMs : 0, renderInterval({ busy, animated, reducedMotion, quality: qualityTier }))
 
-  if (ts !== undefined) {
-    if (lastRafTs) rafAccMs += Math.max(0, ts - lastRafTs)
-    lastRafTs = ts
-  }
-  if (interval > 0 && rafAccMs + 0.5 < interval) return
+  const firstFrame = !lastRafTs
+  if (!firstFrame) rafAccMs += Math.max(0, ts - lastRafTs)
+  lastRafTs = ts
+  if (!firstFrame && interval > 0 && rafAccMs + 0.5 < interval) return
   // 只扣掉一个周期，积压最多留一个周期：落后时不要「连追几帧」，那样更抖
   rafAccMs = interval > 0 ? Math.max(0, Math.min(rafAccMs - interval, interval)) : 0
   const frameStartedAt = performance.now()
@@ -2693,6 +2682,12 @@ function animate(ts) {
     const r0 = performance.now()
     try { renderer.render(scene, camera) } catch { failScene('render_failed'); return }
     renderCost = performance.now() - r0
+    if (loading.value) {
+      loading.value = false
+      const paintedAt = performance.now()
+      if (!readyAt) readyAt = paintedAt
+      qualityMonitor.reset(paintedAt)
+    }
   }
   tuneQuality(performance.now() - frameStartedAt, interval, busy || animated && !reducedMotion)
   samplePerformance()
@@ -3074,6 +3069,7 @@ function applyMachineBoard(data) {
     const m = machines.find((x) => x.no === no)
     if (m?.data) focusMachine(m)
   }
+  boardReady.value = true
 }
 
 // 登记洗衣保存公开备注与消毒液选项，开洗自动退出自己的排队。
@@ -3161,39 +3157,35 @@ async function toggleQueue() {
   }
 }
 
-async function bootstrap(force = false) {
+async function bootstrap() {
   if (dorm.code !== 'guiyuan' || disposed) return
-  loading.value = true
-  error.value = ''
+  await nextTick()
+  if (disposed || dorm.code !== 'guiyuan') return
   try {
-    await nextTick()
     if (contextFailed) { releaseThree(); contextFailed = false }
     if (!renderer) {
-      try { initThree() } catch {
-        releaseThree()
-        failScene('initialization_failed')
-        return
-      }
+      loading.value = true
+      boardReady.value = false
+      initThree()
     }
-    if (contextFailed) return
-    const cached = loadBoard.peek('guiyuan')
-    if (cached) {
-      applyMachineBoard(cached)
-      void syncData(force).catch(() => {})
-    } else await syncData(force)
-    if (disposed) return
-    loading.value = false
-    if (!readyAt) readyAt = performance.now()
-    qualityMonitor.reset(performance.now())
-    if (pendingQualityFallback) {
-      pendingQualityFallback = false
-      showToast({ message: '当前环境暂无法启用所选画质，已切换省电', duration: 3000 })
-    }
-    startPoll()
-  } catch (e) {
-    loading.value = false
-    error.value = e?.message || '加载失败'
+  } catch {
+    releaseThree()
+    failScene('initialization_failed')
+    return
   }
+  if (!renderer || contextFailed) return
+  const cached = loadBoard.peek('guiyuan')
+  if (cached) {
+    try { applyMachineBoard(cached) }
+    catch (e) { dataError.value = e?.message || '暂时无法读取机器状态' }
+  }
+  // 先让场景可见；网络失败只影响机器状态，仍可浏览场景或走 2D。
+  void syncData().catch(() => {})
+  if (pendingQualityFallback) {
+    pendingQualityFallback = false
+    showToast({ message: '当前环境暂无法启用所选画质，已切换省电', duration: 3000 })
+  }
+  startPoll()
 }
 
 // 每 30s 拉一次看板，页面在前台时才轮询，后台标签页不打扰接口
@@ -3227,14 +3219,13 @@ onMounted(() => {
   window.visualViewport?.addEventListener('resize', updateRoomViewport)
   window.visualViewport?.addEventListener('scroll', updateRoomViewport)
   if (dorm.code && dorm.code !== 'guiyuan') { router.replace('/list'); return }
-  if (dorm.code) { bootstrap(); startPoll() }
+  if (dorm.code) bootstrap()
 })
 
 watch(() => dorm.code, (code) => {
   if (!code) return
   if (code !== 'guiyuan') { stopPoll(); router.replace('/list'); return }
   bootstrap()
-  startPoll()
 })
 
 const countdownTimer = setInterval(() => {
@@ -3386,6 +3377,7 @@ onUnmounted(() => {
 .quality-control select { color-scheme: dark; border: 0; background: #142333; color: #e0ecf8; font-size: 12px; min-height: 30px; max-width: 96px; }
 .machine-shortcuts { position: absolute; display: flex; gap: 5px; justify-content: center; bottom: 39px; width: 100%; padding: 0 10px; box-sizing: border-box; }
 .machine-shortcuts button { flex: 0 1 38px; min-width: 29px; height: 36px; padding: 0 4px; color: #d7e9fa; border: 1px solid #38516a; background: #0c1b2be8; border-radius: 9px; cursor: pointer; }
+.machine-shortcuts button:disabled { cursor: default; opacity: 0.65; }
 .machine-shortcuts button[aria-pressed="true"] { color: #a4e2ff; border-color: #79d0fc; background: #18476c; }
 .room-page button:focus-visible, .stage:focus-visible { outline: 2px solid #7dd3fc; outline-offset: -2px; }
 .legend, .orientation { pointer-events: none; }
@@ -3393,6 +3385,7 @@ onUnmounted(() => {
 .room-refresh-error { position: absolute; z-index: 4; top: 88px; left: 12px; right: 12px; display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid #a36a21; border-radius: 10px; background: #322416ed; color: #fcdba0; font-size: 12px; line-height: 1.5; }
 .room-refresh-error span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .room-refresh-error button { flex: none; min-height: 44px; border: 0; border-radius: 8px; padding: 6px 10px; color: #ffe4b2; background: #674515; cursor: pointer; }
+.room-data-loading { position: absolute; z-index: 4; top: 88px; left: 12px; max-width: calc(100% - 24px); padding: 6px 10px; border: 1px solid #3b4a5e; border-radius: 8px; background: #101d2be6; color: #d7e9fa; font-size: 12px; pointer-events: none; }
 
 .stage-mask {
   position: absolute;
@@ -3405,12 +3398,6 @@ onUnmounted(() => {
   background: rgba(10, 17, 25, 0.9);
   color: var(--text-dim, #94a3b8);
   z-index: 5;
-}
-
-.err-text {
-  max-width: 80%;
-  text-align: center;
-  color: #f59e0b;
 }
 
 .spin {

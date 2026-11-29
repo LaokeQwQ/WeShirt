@@ -74,7 +74,9 @@ export function registerPermissionMiddleware(app,{store,env={},readStore,authent
       const message=messages.find(row=>row.id===messageId)
       if(message&&message.userId!==user.id)resource='adminMessages'
     }
-    const site=await (c.get('preparedReadSite')||getSiteConfig(source)),access=temporary||await getUserPermissions(source,user,site.buildings)
+    const siteRead=c.get('preparedReadSite')||getSiteConfig(source)
+    const [site]=await Promise.all([siteRead,c.req.path==='/api/tasks'&&readMethod(c.req.method)&&!temporary?source.get('meta:siteAdmins',[]):null])
+    const access=temporary||await getUserPermissions(source,user,site.buildings)
     c.set('userAccess',access)
     const readNotice=c.req.method==='POST'&&(c.req.path==='/api/messages/read'||/^\/api\/messages\/notices\/(?:[^/]+\/)?read$/.test(c.req.path))
     const row=access.permissions[resource],mode=readMethod(c.req.method)||c.req.path==='/api/mcp'||readNotice?'view':'operate'
@@ -172,7 +174,9 @@ export function registerPermissionMiddleware(app,{store,env={},readStore,authent
     if(data.occupancy)data.occupancy=Object.fromEntries(Object.entries(data.occupancy).filter(([id])=>allowed(dormOf(id))))
     if(data.mapping){const wrapper=data.mapping.mapping?'mapping':null;const map=wrapper?data.mapping.mapping:data.mapping;const filtered=Object.fromEntries(Object.entries(map).filter(([,id])=>allowed(dormOf(id))));if(wrapper)data.mapping.mapping=filtered;else data.mapping=filtered}
     if(data.dormBuildings)data.dormBuildings=data.dormBuildings.filter(b=>allowed(b.code))
-    for(const field of ['tasks','queue','machines','messages','inspections','announcements','items','users','notices','buildings','rows'])if(Array.isArray(data[field])){
+    const collectionFields=['tasks','queue','machines','messages','inspections','announcements','items','users','notices','buildings','rows']
+    if(resource==='tasks')collectionFields.push('activeTasks','history')
+    for(const field of collectionFields)if(Array.isArray(data[field])){
       data[field]=data[field].filter(item=>allowed(item.dormBuilding||item.channel||(['buildings'].includes(field)?item.code:null)||dormOf(item.machineId||(['machines','rows'].includes(field)?item.id:null))))
       if(data.total!=null)data.total=data[field].length
       if(data.pagination)data.pagination={...data.pagination,total:data[field].length,hasMore:false}
@@ -186,7 +190,7 @@ export function registerPermissionMiddleware(app,{store,env={},readStore,authent
   })
 }
 
-export function registerPermissionRoutes(app,{store,authenticate,checkSuperAdmin}){
+export function registerPermissionRoutes(app,{store,readStore,authenticate,checkSuperAdmin}){
   const highest=async c=>!c.get('temporaryAdminAccess')&&(await checkSuperAdmin?.(c)||(await getUserPermissions(store,await authenticate(c),(await getSiteConfig(store)).buildings)).identity.role==='super')
   const snapshot=async(c,selectedId)=>{
     const site=await getSiteConfig(store),q=(c.req.query('q')||'').trim().toLowerCase()
@@ -197,7 +201,13 @@ export function registerPermissionRoutes(app,{store,authenticate,checkSuperAdmin
     if(user){const access=await getUserPermissions(store,user,site.buildings);selected={user:{id:user.id,nick:user.nick||'同学',role:access.identity.role},base:access.base,permissions:access.permissions,overrides:access.overrides}}
     return {canManage:true,resources:PERMISSION_RESOURCES,buildings:site.buildings,users,selected}
   }
-  app.get('/api/user/permissions',async c=>{const temporary=c.get('temporaryAdminAccess');const user=await authenticate(c);if(!user&&!temporary)return apiErr('unauthorized','请先登录',401);const access=temporary||await getUserPermissions(store,user,(await getSiteConfig(store)).buildings);return json({identity:access.identity,adminVisible:access.adminVisible,permissions:access.permissions},200,{'cache-control':'no-store'})})
+  app.get('/api/user/permissions',async c=>{
+    const temporary=c.get('temporaryAdminAccess'),user=await authenticate(c)
+    if(!user&&!temporary)return apiErr('unauthorized','请先登录',401)
+    const source=readStore?.(c)||store
+    const access=temporary||await getUserPermissions(source,user,(await (c.get('preparedReadSite')||getSiteConfig(source))).buildings)
+    return json({identity:access.identity,adminVisible:access.adminVisible,permissions:access.permissions},200,{'cache-control':'no-store'})
+  })
   app.get('/api/admin/permissions',async c=>{if(!await highest(c))return apiErr('forbidden','仅总管可管理个人权限',403);return json(await snapshot(c,c.req.query('userId')),200,{'cache-control':'no-store'})})
   app.patch('/api/admin/permissions/:id',async c=>{
     if(!await highest(c))return apiErr('forbidden','仅总管可管理个人权限',403)
