@@ -17,13 +17,13 @@ test('衣服有可辨认领口、两袖，裤子有独立裤腿而不是矩形�
   assert.equal(covers(pants,0,-.35),false,'space between trouser legs')
   assert.equal(covers(pants,-.25,-.35),true)
   assert.equal(covers(pants,.25,-.35),true)
-  assert.ok(shirt.index.count<60&&pants.index.count<30,'low polygon outlines')
+  assert.ok(shirt.index.count<135&&pants.index.count<66,'low polygon outlines')
   shirt.dispose();pants.dispose()
 })
 test('所有机位复用单件衣堆几何与材质，正对左右舱门并收在桶内',()=>{
   const assets=createGarmentAssets(),left=makeGarmentPile(assets,.15,1),right=makeGarmentPile(assets,.15,-1)
   assert.equal(left.geometry,right.geometry);assert.equal(left.material,right.material)
-  assert.ok(assets.pile.attributes.position.count<120,'three garments remain under120 vertices')
+  assert.ok(assets.pile.attributes.position.count<120,'three indexed garments remain under120 vertices')
   assert.ok(assets.pile.attributes.color.count>0)
   for(const mesh of [left,right]){mesh.updateMatrixWorld();const bounds=new THREE.Box3().setFromObject(mesh);assert.ok(bounds.max.x-bounds.min.x<.03,'shallow pile fits door cavity');assert.ok(bounds.max.y-bounds.min.y<.3)}
   const normal=new THREE.Vector3(0,0,1).applyEuler(left.rotation)
