@@ -83,20 +83,26 @@ function hasSecret(event, expected) {
 export function createApiPreviewHandler({ rdb, env = {} } = {}) {
   const secret = env.WESHIRT_PREVIEW_SECRET
   const configured = typeof rdb?.rpc === 'function' && typeof secret === 'string' && /^[a-zA-Z0-9_-]{32,128}$/.test(secret)
+  const publicOrigin = publicBoardOrigin(env.WESHIRT_PUBLIC_BOARD_ORIGIN)
   const expected = Buffer.from('Bearer ' + (configured ? secret : ''))
   let app
   return async (event = {}) => {
     const eventId = 'evt_' + randomBytes(12).toString('hex')
     const method = event.httpMethod ?? event.requestContext?.http?.method
-    const error = (status, code) => safeReply(status, eventId, method === 'HEAD' ? '' : JSON.stringify({ error: { status, code, eventId } }))
+    const origin = Object.entries(event.headers ?? {}).find(([key]) => key.toLowerCase() === 'origin')?.[1]
+    const cors = publicOrigin ? { Vary: 'Origin', ...(origin === publicOrigin ? {
+      'Access-Control-Allow-Origin': publicOrigin, 'Access-Control-Expose-Headers': 'X-Event-ID, Server-Timing',
+    } : {}) } : {}
+    const error = (status, code) => safeReply(status, eventId, method === 'HEAD' ? '' : JSON.stringify({ error: { status, code, eventId } }), cors)
     if (!configured) return error(503, 'preview_unavailable')
+    if (origin && publicOrigin && origin !== publicOrigin) return error(403, 'origin_not_allowed')
     if (!['GET', 'HEAD'].includes(method)) return error(405, 'method_not_allowed')
     const input = parseRoute(event)
-    if (env.WESHIRT_BOARD_ONLY === 'true' && input?.route !== 'machines') return error(404, 'not_found')
+    if ((env.WESHIRT_BOARD_ONLY === 'true' || publicOrigin) && input?.route !== 'machines') return error(404, 'not_found')
     if (env.WESHIRT_PREVIEW_PUBLIC_HEALTH === 'true' && input?.route === 'health') {
       return safeReply(200, eventId, method === 'HEAD' ? '' : '{"ok":true}')
     }
-    if (!hasSecret(event, expected)) return error(401, 'unauthorized')
+    if (!publicOrigin && !hasSecret(event, expected)) return error(401, 'unauthorized')
     if (!input) return error(404, 'not_found')
     try {
       if (!app) {
@@ -116,10 +122,19 @@ export function createApiPreviewHandler({ rdb, env = {} } = {}) {
       const response = await app.fetch(new Request(url, { method }), undefined, { waitUntil() {} })
       const body = method === 'HEAD' ? '' : await response.text()
       return safeReply(response.status, response.headers.get('X-Event-ID') || eventId, body, {
+        ...cors,
         'Server-Timing': 'application;dur=' + (performance.now() - started).toFixed(1),
       })
     } catch {
       return error(503, 'preview_unavailable')
     }
   }
+}
+
+function publicBoardOrigin(value) {
+  if (typeof value !== 'string' || !value) return ''
+  try {
+    const url = new URL(value)
+    return url.protocol === 'https:' && value === url.origin ? url.origin : ''
+  } catch { return '' }
 }

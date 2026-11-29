@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { DORM_BUILDINGS, normalizeDormBuilding, dormBuildingName } from '../../../packages/core/buildings.js'
 import { useUserStore } from './user'
 import { api } from '../api'
+import { publicBoardReader } from '../publicBoardRead.js'
 
 const STORAGE_KEY = 'ws_dorm_preferences'
 const LAST_ROOM_KEY = 'ws_last_public_dorm'
@@ -30,6 +31,7 @@ export const useDormStore = defineStore('dorm', {
     async loadSite() {
       try {
         const site=await api('/api/site',{auth:false})
+        publicBoardReader.configure(site.publicBoardReadUrl)
         if(Array.isArray(site.buildings))this.catalog=site.buildings
         this.siteName=site.name||'等衣';this.iconUrl=site.iconUrl||''
         document.title=this.siteName+' · 洗衣房'
