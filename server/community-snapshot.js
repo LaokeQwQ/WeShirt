@@ -20,7 +20,7 @@ export function communitySnapshot(c, store) {
     const cachedStore = {
       get(key, fallback = null) {
         if (!reads.has(key)) reads.set(key, new Promise((resolve, reject) => {
-          if (!pending.length) queueMicrotask(flush)
+          if (!pending.length) void Promise.resolve().then(flush)
           pending.push({ key, fallback, resolve, reject })
         }))
         return reads.get(key)
