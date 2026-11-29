@@ -124,3 +124,65 @@ test('a recent CloudBase snapshot older than the one already displayed triggers 
   assert.equal(fallbackReads, 2)
   assert.ok(Date.parse(latest.board.updatedAt) > Date.parse(first.board.updatedAt))
 })
+
+test('a first EdgeOne 503 recovers when the site discovers CloudBase during startup', async () => {
+  let resolveDiscovery, sawEdgeFailure
+  const edgeFailed = new Promise(resolve => { sawEdgeFailure = resolve })
+  const reader = createPublicBoardReader({ fetchImpl: async () => Response.json(snapshot()) })
+  reader.discover(new Promise(resolve => { resolveDiscovery = resolve }))
+  const unavailable = Object.assign(new Error('busy'), { status: 503 })
+  const load = createBoardQuery(async () => { sawEdgeFailure(); throw unavailable }, { readDirect: reader.read })
+
+  const firstLoad = load({ dorm })
+  await edgeFailed
+  resolveDiscovery(endpoint)
+  assert.equal((await firstLoad).board.dormBuilding, dorm)
+})
+
+test('an EdgeOne 503 can fall back to the latest scoped layout with unknown machine states', async () => {
+  const data = snapshot({ syncFailed: true })
+  data.freshness.errorStage = 'upstream_fetch'
+  data.board.floors[0].machines[0] = { id: 'm1', displayName: '1号洗衣机', dormBuilding: dorm,
+    state: 'occupied', finishAt: '2026-01-01T00:45:00Z', registrationPending: true, availabilityLabel: '登记使用中' }
+  const reader = createPublicBoardReader({ fetchImpl: async () => Response.json(data) })
+  reader.configure(endpoint)
+  let edgeStatus = 503
+  const load = createBoardQuery(async () => { throw Object.assign(new Error('EdgeOne busy'), { status: edgeStatus }) }, { readDirect: reader.read })
+
+  const limit = await load({ dorm })
+  assert.equal(limit.board.updatedAt, data.board.updatedAt)
+  assert.equal(limit.freshness.errorStage, 'upstream_fetch')
+  assert.equal(limit.board.freshness.layoutOnly, true)
+  assert.equal(limit.board.freshness.stale, true)
+  assert.equal(limit.board.unknown, 1)
+  assert.equal(limit.board.occupied, 0)
+  const machine = limit.board.floors[0].machines[0]
+  assert.equal(machine.displayName, '1号洗衣机')
+  assert.equal(machine.state, 'unknown')
+  assert.equal(machine.layoutOnly, true)
+  assert.equal(machine.finishAt, undefined)
+  assert.equal(machine.registrationPending, undefined)
+  assert.equal(machine.availabilityLabel, undefined)
+
+  edgeStatus = 404
+  await assert.rejects(load({ dorm, force: true }), { status: 404 })
+})
+
+test('a degraded layout does not replace a recent healthy board or a newer snapshot', async () => {
+  let current = snapshot()
+  let now = serverNow
+  const reader = createPublicBoardReader({ fetchImpl: async () => Response.json(current) })
+  reader.configure(endpoint)
+  const unavailable = Object.assign(new Error('busy'), { status: 503 })
+  const load = createBoardQuery(async () => { throw unavailable }, { readDirect: reader.read, now: () => now })
+  const healthy = await load({ dorm })
+
+  current = snapshot({ ageMs: 1000, syncFailed: true })
+  await assert.rejects(load({ dorm, force: true }), unavailable)
+  assert.equal(load.peek(dorm), healthy)
+
+  now += 80_000
+  current = snapshot({ ageMs: 3000, syncFailed: true })
+  await assert.rejects(load({ dorm, force: true }), unavailable)
+  assert.equal(load.peek(dorm), healthy)
+})

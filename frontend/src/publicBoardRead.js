@@ -16,17 +16,32 @@ function cachedEndpoint(getStorage, now) {
   return ''
 }
 
-function isFreshBoard(data, dorm) {
+function usableBoard(data, dorm) {
   const { board, freshness } = data || {}
   if (board?.dormBuilding !== dorm || !Array.isArray(board.floors) ||
       !board.floors.every(floor => Array.isArray(floor?.machines) && floor.machines.every(machine => machine?.dormBuilding === dorm)) ||
       board.floors.reduce((count, floor) => count + floor.machines.length, 0) !== board.total ||
-      freshness?.stale !== false || freshness.syncFailed !== false || freshness.updatedAt !== board.updatedAt ||
-      typeof freshness.updatedAt !== 'string' || typeof freshness.serverNow !== 'string') return false
+      typeof freshness?.stale !== 'boolean' || typeof freshness.syncFailed !== 'boolean' || freshness.updatedAt !== board.updatedAt ||
+      typeof freshness.updatedAt !== 'string' || typeof freshness.serverNow !== 'string') return null
 
   // Compare timestamps from the same service clock, independent of device clock skew.
   const age = Date.parse(freshness.serverNow) - Date.parse(freshness.updatedAt)
-  return age >= 0 && age <= BOARD_MAX_AGE_MS && freshness.ageSeconds === Math.floor(age / 1000)
+  if (!(age >= 0 && age <= BOARD_MAX_AGE_MS) || freshness.ageSeconds !== Math.floor(age / 1000)) return null
+  if (!freshness.stale && !freshness.syncFailed) return data
+  if (!board.total) return null
+
+  // Keep the room layout without a countdown or a device/registration status.
+  const floors = board.floors.map(({ code, name, machines }) => ({ code, name, machines: machines.map(machine => {
+    const { id, name, displayName, originalName, remarkName, kind, floorCode, slot, dormBuilding } = machine
+    return { id, name, displayName, originalName, remarkName, kind, floorCode, slot, dormBuilding,
+      state: 'unknown', layoutOnly: true, health: { stale: true } }
+  }) }))
+  return {
+    board: { dormBuilding: dorm, buildingName: board.buildingName, updatedAt: board.updatedAt, floors,
+      total: board.total, idle: 0, occupied: 0, faulty: 0, unknown: board.total },
+    mapping: data.mapping,
+    freshness: { ...freshness, layoutOnly: true, stale: true },
+  }
 }
 
 export function createPublicBoardReader({
@@ -37,6 +52,7 @@ export function createPublicBoardReader({
 } = {}) {
   let endpoint = cachedEndpoint(getStorage, now)
   let retryAt = 0, revision = 0
+  let discovery
 
   function configure(value) {
     const next = publicBoardReadUrl(value)
@@ -52,7 +68,21 @@ export function createPublicBoardReader({
     } catch { /* The current tab can use the discovered endpoint without storage. */ }
   }
 
-  async function read(dorm) {
+  function discover(request) {
+    const pending = Promise.resolve(request).then(value => {
+      if (discovery === pending) configure(value)
+    }).catch(() => {}).finally(() => {
+      if (discovery === pending) discovery = null
+    })
+    discovery = pending
+  }
+
+  async function read(dorm, { waitForDiscovery = false } = {}) {
+    if (waitForDiscovery && !endpoint && discovery) {
+      let timer
+      try { await Promise.race([discovery, new Promise(resolve => { timer = setTimeout(resolve, timeoutMs) })]) }
+      finally { clearTimeout(timer) }
+    }
     if (!endpoint || now() < retryAt || !/^[a-z][a-z0-9_-]{0,31}$/.test(dorm)) return null
     const url = `${endpoint}?route=machines&dorm=${dorm}`
     const current = revision
@@ -85,7 +115,7 @@ export function createPublicBoardReader({
       }
       const bytes = await readStreamBytes(response.body, BOARD_MAX_BYTES)
       const data = bytes?.length ? JSON.parse(new TextDecoder().decode(bytes)) : null
-      return isFreshBoard(data, dorm) ? data : null
+      return usableBoard(data, dorm)
     }
 
     try {
@@ -95,7 +125,7 @@ export function createPublicBoardReader({
     finally { clearTimeout(timer) }
   }
 
-  return { configure, read }
+  return { configure, discover, read }
 }
 
 export const publicBoardReader = createPublicBoardReader()

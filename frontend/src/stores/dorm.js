@@ -30,8 +30,9 @@ export const useDormStore = defineStore('dorm', {
   actions: {
     async loadSite() {
       try {
-        const site=await api('/api/site',{auth:false})
-        publicBoardReader.configure(site.publicBoardReadUrl)
+        const request = api('/api/site', { auth: false })
+        publicBoardReader.discover(request.then(site => site.publicBoardReadUrl))
+        const site = await request
         if(Array.isArray(site.buildings))this.catalog=site.buildings
         this.siteName=site.name||'等衣';this.iconUrl=site.iconUrl||''
         document.title=this.siteName+' · 洗衣房'

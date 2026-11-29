@@ -64,6 +64,7 @@
         </div>
         <div class="mp-body" :key="selected?.no || facility">
           <ul v-if="facility" class="mp-rules"><li v-for="line in FACILITY_RULES[facility]" :key="line">{{ line }}</li></ul>
+          <p v-else-if="selected?.layoutOnly" class="mp-hint-dim">暂时无法确认机器状态，当前仅显示机位。</p>
           <template v-else-if="selected">
             <div v-show="panelTab === 'register'" id="mp-register" role="tabpanel" aria-labelledby="mp-register-tab">
               <p v-if="selected.state === 'unknown'" class="mp-hint-dim">此机位暂未匹配设备，请先确认现场情况。</p>
@@ -109,7 +110,7 @@
             </div>
           </template>
         </div>
-        <footer v-if="selected" class="mp-actions">
+        <footer v-if="selected && !selected.layoutOnly" class="mp-actions">
           <template v-if="panelTab === 'register'">
             <van-button v-if="selected.kind === 'dryer' || selected.state !== 'faulty'" class="mp-register" type="primary" :loading="submitting" :disabled="!selected.machineId" @click="selected.kind === 'dryer' ? quickStartDryer() : quickStart()">登记{{ selected.kind === 'dryer' ? '烘干' : '洗衣' }}<span class="mp-register-detail">{{ registrationMode === 'machine' ? '按机器余时' : (selected.kind === 'dryer' ? dryMinutes : chosenMinutes) + ' 分钟' }}</span></van-button>
             <van-button class="mp-queue-button" :type="myQueueEntry ? 'warning' : 'default'" :loading="queueSubmitting" :disabled="!selected.machineId" @click="toggleQueue">{{ myQueueEntry ? '取消排队' : '排队等这台' }}</van-button>
@@ -190,6 +191,7 @@ async function retrySync() {
 watch(() => [userStore.isLoggedIn, dorm.code], () => nextTick(updateRoomViewport))
 const loading = ref(true)
 const boardReady = ref(false)
+const boardLayoutOnly = ref(false)
 const staleMin = ref(null) // 看板数据过期多少分钟（≥3 才提示）
 const dataError = ref('')
 let boardClockOffset = 0
@@ -226,7 +228,8 @@ const machineLeftMin = computed(() => machineRemainingMinutes(selected.value, cl
 function selectWashProgram(value) { chosenMinutes.value = value.minutes; program.value = value.minutes === 6 ? 'self_clean' : ''; programLabel.value = value.label }
 function clearWashProgram() { program.value = ''; programLabel.value = '' }
 function registrationState(kind) {
-  return { ...registrationSnapshot(selected.value, { mode: registrationMode.value, minutes: kind === 'dryer' ? dryMinutes.value : chosenMinutes.value, program: program.value, programLabel: programLabel.value, note: noteText.value, useDisinfectant: useDisinfectant.value, selfCleaned: selfCleaned.value }), userId: userStore.user?.id || '', dorm: dorm.code, disposed }
+  const machine = selected.value?.layoutOnly ? null : selected.value
+  return { ...registrationSnapshot(machine, { mode: registrationMode.value, minutes: kind === 'dryer' ? dryMinutes.value : chosenMinutes.value, program: program.value, programLabel: programLabel.value, note: noteText.value, useDisinfectant: useDisinfectant.value, selfCleaned: selfCleaned.value }), userId: userStore.user?.id || '', dorm: dorm.code, disposed }
 }
 
 // 每个任务的预计提醒时间（展示用，和真正下发的口径一致）
@@ -411,7 +414,7 @@ async function quickStartDryer() {
 }
 
 async function submitRegistration(kind) {
-  if (submitting.value) return
+  if (submitting.value || selected.value?.layoutOnly) return
   if (kind === 'dryer' && registrationMode.value === 'duration') clampDry()
   if (!selected.value?.machineId) { showToast('机位尚未绑定，请联系管理员'); return }
   const session = taskSessionKey(userStore)
@@ -2951,7 +2954,7 @@ function applyDrumVisual(m) {
 const QUEUE_BUCKET_COLORS = [0x3f8fd2, 0xd26a8a, 0x4fae86, 0xd9a13f]
 function updateQueueVisuals() {
   const counts = new Map()
-  for (const entry of queueList.value) counts.set(entry.machineId, (counts.get(entry.machineId) || 0) + 1)
+  if (!boardLayoutOnly.value) for (const entry of queueList.value) counts.set(entry.machineId, (counts.get(entry.machineId) || 0) + 1)
   for (const m of machines) {
     if (!m.queueGroup) continue
     // 只在数量变化时重建
@@ -3029,7 +3032,8 @@ async function performSyncData(force) {
 
 function applyMachineBoard(data) {
   const slotMap = data.mapping || {}
-  dataError.value = data.freshness?.syncFailed ? '最近一次同步未成功，当前显示上次有效状态' : ''
+  boardLayoutOnly.value = data.freshness?.layoutOnly === true
+  dataError.value = boardLayoutOnly.value ? '暂时无法确认机器状态，当前仅显示机位' : data.freshness?.syncFailed ? '最近一次同步未成功，当前显示上次有效状态' : ''
   const serverNow = Date.parse(data.freshness?.serverNow || '')
   const receivedAt = data.board.freshness?.receivedAt
   boardClockOffset = Number.isFinite(serverNow) && Number.isFinite(receivedAt) ? serverNow - receivedAt : 0
@@ -3071,6 +3075,7 @@ function applyMachineBoard(data) {
           availabilityLabel: hit.availabilityLabel || '',
           registrationPending: hit.registrationPending === true,
           availabilitySource: hit.availabilitySource || '',
+          layoutOnly: boardLayoutOnly.value,
           rawState: hit.rawState,
           kind: hit.kind || m.kind,
           name: hit.name || wantedId,
@@ -3079,7 +3084,7 @@ function applyMachineBoard(data) {
           displayName: hit.displayName || hit.remarkName || hit.name,
           machineId: hit.id
         }
-      : { state: 'unknown', leftMin: null, name: boundId ? '绑定设备暂不可用' : '机位尚未绑定', rawName: null, machineId: '', kind: m.kind }
+      : { state: 'unknown', leftMin: null, name: boundId ? '绑定设备暂不可用' : '机位尚未绑定', rawName: null, machineId: '', kind: m.kind, layoutOnly: boardLayoutOnly.value }
     const hex = STATE_HEX[m.data.state] || STATE_HEX.unknown
     m.ringMat.color.setHex(hex)
     m.ringMat.emissive.setHex(hex)
@@ -3089,7 +3094,7 @@ function applyMachineBoard(data) {
   }
 
   // 视觉回归用：?demo=1 强制确定性状态（4 占用 / D1 异常占用 / 3 故障 / 其余空闲）
-  if (route.query.demo) {
+  if (route.query.demo && !boardLayoutOnly.value) {
     for (const m of machines) {
       if (m.no === 4) {
         m.data.state = 'occupied'
@@ -3138,7 +3143,7 @@ async function loadMachineMessages() {
   const request = ++machineMessageRequest
   const id = selected.value?.machineId
   machineMessagesError.value = ''
-  if (panelTab.value !== 'comments' || !id) { machineMessagesLoading.value = false; return }
+  if (panelTab.value !== 'comments' || !id || selected.value?.layoutOnly) { machineMessagesLoading.value = false; return }
   if (!userStore.ready) { machineMessagesLoading.value = true; return }
   if (!userStore.isLoggedIn) {
     machineMessagesLoading.value = false
@@ -3155,7 +3160,7 @@ async function loadMachineMessages() {
     if (!disposed && request === machineMessageRequest) machineMessagesLoading.value = false
   }
 }
-watch(() => [panelTab.value, selected.value?.machineId, dorm.code, userStore.ready, userStore.user?.id], () => {
+watch(() => [panelTab.value, selected.value?.machineId, selected.value?.layoutOnly, dorm.code, userStore.ready, userStore.user?.id], () => {
   machineMessages.value = []
   void loadMachineMessages()
 }, { flush: 'sync' })
@@ -3164,7 +3169,7 @@ watch(() => [panelTab.value, selected.value?.machineId, dorm.code, userStore.rea
 async function postMachineMessage() {
   if (!userStore.ready) { showToast('正在恢复账号，请稍等'); return }
   const t = msgText.value.trim()
-  if (!t || !selected.value?.machineId) return
+  if (!t || !selected.value?.machineId || selected.value.layoutOnly) return
   try {
     await api('/api/messages', {
       method: 'POST',
@@ -3195,7 +3200,7 @@ const selectedQueueCount = computed(() => {
 
 async function toggleQueue() {
   if (!userStore.ready) { showToast('正在恢复账号，请稍等'); return }
-  if (!selected.value?.machineId) return
+  if (!selected.value?.machineId || selected.value.layoutOnly) return
   queueSubmitting.value = true
   try {
     if (myQueueEntry.value) {

@@ -13,9 +13,9 @@
     <div class="board-content">
     <div class="stats">
       <div class="stat"><div class="stat-num">{{ board?.total ?? '-' }}</div><div class="stat-label">本楼机器</div></div>
-      <div class="stat idle"><div class="stat-num">{{ board?.idle ?? '-' }}</div><div class="stat-label">空闲</div></div>
-      <div class="stat occ"><div class="stat-num">{{ board?.occupied ?? '-' }}</div><div class="stat-label">占用</div></div>
-      <div class="stat fal"><div class="stat-num">{{ board?.faulty ?? '-' }}</div><div class="stat-label">故障</div></div>
+      <div class="stat idle"><div class="stat-num">{{ liveBoard?.idle ?? '-' }}</div><div class="stat-label">空闲</div></div>
+      <div class="stat occ"><div class="stat-num">{{ liveBoard?.occupied ?? '-' }}</div><div class="stat-label">占用</div></div>
+      <div class="stat fal"><div class="stat-num">{{ liveBoard?.faulty ?? '-' }}</div><div class="stat-label">故障</div></div>
     </div>
 
     <div class="board-heading"><h2>{{ dorm.name }}洗衣房</h2><span>{{ sourceBoard ? `更新于 ${new Date(sourceBoard.updatedAt).toLocaleTimeString('zh-CN', {hour:'2-digit',minute:'2-digit'})}` : '正在读取…' }}</span></div>
@@ -38,6 +38,7 @@
       </div>
     </van-pull-refresh>
     <div v-if="error && board" class="board-tip">刷新失败，显示上次数据：{{ error }}</div>
+    <div v-else-if="sourceBoard?.freshness?.layoutOnly" class="board-tip">暂时无法确认机器状态，当前仅显示机位 <button @click="load(true)">重新检查</button></div>
     <div v-else-if="sourceBoard?.freshness?.syncFailed" class="board-tip">最近一次同步未成功，显示上次有效数据 <button @click="load(true)">重新检查</button></div>
     <div v-else-if="staleMinutes >= 3" class="board-tip">数据已 {{ staleMinutes }} 分钟未更新，请以现场为准</div>
     </div>
@@ -77,6 +78,7 @@ const board = computed(() => {
   const all = floors.value.flatMap((f) => f.machines || [])
   return { ...sourceBoard.value, total: all.length, idle: all.filter((m) => m.state === 'idle').length, occupied: all.filter((m) => ['occupied', 'abnormal'].includes(m.state)).length, faulty: all.filter((m) => m.state === 'faulty').length }
 })
+const liveBoard = computed(() => sourceBoard.value?.freshness?.layoutOnly ? null : board.value)
 const staleMinutes = computed(() => boardAgeMinutes(sourceBoard.value, now.value))
 const activeFloor = ref('all')
 const kind = ref('')

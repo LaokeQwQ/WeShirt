@@ -9,12 +9,23 @@ export function createBoardQuery(request, { readDirect, ttlMs = 5000, cooldownMs
     if (!force && entry.cached && now() - entry.cachedAt < ttlMs) return Promise.resolve(entry.cached)
     if (!force && entry.lastError && now() < entry.retryAt) return Promise.reject(entry.lastError)
     entry.inflight = Promise.resolve().then(async () => {
-      if (dorm && readDirect) {
-        const direct = await readDirect(dorm)
-        const previous = Date.parse(entry.cached?.board?.updatedAt || '')
-        if (direct && !(Date.parse(direct.board.updatedAt) < previous)) return direct
+      const direct = dorm && readDirect ? await readDirect(dorm) : null
+      const previous = Date.parse(entry.cached?.board?.updatedAt || '')
+      const isCurrent = data => data && !(Date.parse(data.board.updatedAt) < previous)
+      if (isCurrent(direct) && !direct.freshness?.layoutOnly) return direct
+      try {
+        return await request('/api/machines' + (dorm ? '?dorm=' + dorm : ''), { auth: false, headers: { 'Cache-Control': 'no-cache' } })
+      } catch (error) {
+        // A cold request can reach EdgeOne before the site discovers CloudBase.
+        if (!dorm || !readDirect || ![0, 500, 502, 503, 504].includes(error?.status)) throw error
+        const fallback = direct || await readDirect(dorm, { waitForDiscovery: true })
+        if (!isCurrent(fallback)) throw error
+        if (!fallback.freshness?.layoutOnly) return fallback
+        const cached = entry.cached?.board?.freshness
+        const cacheAge = cached?.ageSeconds * 1000 + Math.max(0, now() - cached?.receivedAt)
+        if (error.status === 503 && !(cached?.stale === false && cached.syncFailed === false && cacheAge < 75_000)) return fallback
+        throw error
       }
-      return request('/api/machines' + (dorm ? '?dorm=' + dorm : ''), { auth: false, headers: { 'Cache-Control': 'no-cache' } })
     }).then((data) => {
       if (!Array.isArray(data?.board?.floors)) throw new Error('看板数据格式异常，请稍后重试')
       if (dorm && data.board.dormBuilding !== dorm) throw new Error('楼栋数据不匹配，请刷新重试')

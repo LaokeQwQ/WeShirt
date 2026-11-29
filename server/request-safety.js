@@ -36,6 +36,9 @@ export function recordRequestFailure(c, error) {
     error?.message === 'mobile_store_unavailable' ? 'mobile_store_unavailable' :
     Object.hasOwn(types, error?.name) ? types[error.name] : 'unclassified'
   c.set('failureCategory', category)
+  if (category === 'site_store_unavailable' && /^(?:http_[1-5][0-9]{2}|timeout|network|body_read|body_limit|response_shape|record_shape)$/.test(error?.siteStoreFailure || '')) {
+    c.set('siteStoreFailure', error.siteStoreFailure)
+  }
 }
 
 async function snapshotResponse(response) {
@@ -70,6 +73,7 @@ async function finalize(c, store) {
   headers.set('content-type', 'application/json; charset=utf-8'); headers.set('cache-control', 'no-store')
   c.res = new Response(JSON.stringify(payload), { status: response.status, headers })
   const failureCategory = c.get('failureCategory')
+  const siteStoreFailure = c.get('siteStoreFailure')
   const authStage = c.get('authStage')
   const registrationStage = c.get('registrationStage')
   await persistAudit(c, logEvent(store, {
@@ -78,6 +82,7 @@ async function finalize(c, store) {
       eventId: id, status: response.status, method: c.req.method,
       code: typeof code === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(code) ? code : typeof code === 'number' ? code : 'http_error',
       ...(failureCategory ? { failureCategory } : {}),
+      ...(siteStoreFailure ? { siteStoreFailure } : {}),
       ...(typeof authStage === 'string' && /^(?:challenge|exchange|refresh)_[a-z_]{1,40}$/.test(authStage) ? { authStage } : {}),
       ...(typeof registrationStage === 'string' && /^(?:auth|machine_and_user_read|registration_state_read|task_write|occupancy_write|queue_write|registered)$/.test(registrationStage) ? { registrationStage } : {}),
     },

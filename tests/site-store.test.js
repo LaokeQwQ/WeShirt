@@ -96,6 +96,25 @@ test('ambiguous reads retry, writes do not, and bad policy rows fail closed', as
   await assert.rejects(store.get('meta:siteAdmins', []), unavailable)
 })
 
+test('gateway script errors and broken response envelopes get one safe read retry', async () => {
+  for (const broken of [
+    () => new Response('gateway', { status: 545 }),
+    () => new Response('truncated JSON', { status: 200 }),
+  ]) {
+    let calls = 0
+    const store = createRemoteSiteStore({ url, secret, fetch: async (_url, init) => {
+      calls++
+      if (JSON.parse(init.body).op !== 'get' || calls === 1) return broken()
+      return Response.json(envelope({ found: true, value: { id: 'user' } }))
+    } })
+    assert.deepEqual(await store.get('user:user'), { id: 'user' })
+    assert.equal(calls, 2)
+    await assert.rejects(store.put('user:user', {}), error => error.code === 'site_store_unavailable' &&
+      ['http_545', 'response_shape'].includes(error.siteStoreFailure))
+    assert.equal(calls, 3)
+  }
+})
+
 test('a repeated or out-of-scope list page fails instead of returning a partial result', async () => {
   let attempted = 0
   const store = createRemoteSiteStore({ url, secret, fetch: async () => {
