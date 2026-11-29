@@ -597,6 +597,7 @@ const GEO = {
   ring: new THREE.TorusGeometry(0.238, 0.022, 12, 48),
   ringDryer: new THREE.TorusGeometry(0.263, 0.022, 12, 48),
   base: new THREE.BoxGeometry(0.72, 0.035, 0.76),
+  lifter: new THREE.CapsuleGeometry(0.018, 0.154, 4, 12).rotateZ(Math.PI / 2),
   drumBase: new THREE.CylinderGeometry(0.19, 0.19, 0.012, 32),
   drumBaseDryer: new THREE.CylinderGeometry(0.214, 0.214, 0.012, 32),
   drumLip: new THREE.TorusGeometry(0.164, 0.01, 8, 32),
@@ -760,30 +761,29 @@ function perforatedMetalTexture() {
   c.width = c.height = 256
   const ctx = c.getContext('2d')
   const g = ctx.createLinearGradient(0, 0, 256, 256)
-  g.addColorStop(0, '#f4f7fa')
-  g.addColorStop(0.45, '#b7c3ce')
-  g.addColorStop(1, '#8ea0af')
+  g.addColorStop(0, '#bbc4ca')
+  g.addColorStop(0.48, '#cbd2d7')
+  g.addColorStop(1, '#aebbc4')
   ctx.fillStyle = g
   ctx.fillRect(0, 0, 256, 256)
-  ctx.fillStyle = '#1c242e'
-  for (let y = 10; y < 256; y += 18) {
-    const shift = Math.floor(y / 18) % 2 ? 9 : 0
-    for (let x = shift; x < 256; x += 18) {
+  ctx.fillStyle = '#39434b'
+  for (let y = 10; y < 256; y += 10) {
+    const shift = Math.floor(y / 10) % 2 ? 5 : 0
+    for (let x = shift; x < 256; x += 10) {
       ctx.beginPath()
-      ctx.arc(x, y, 3.1, 0, Math.PI * 2)
+      ctx.arc(x, y, 1.7, 0, Math.PI * 2)
       ctx.fill()
     }
   }
   const tex = new THREE.CanvasTexture(c)
   tex.colorSpace = THREE.SRGBColorSpace
   tex.wrapS = tex.wrapT = THREE.RepeatWrapping
-  tex.repeat.set(2, 2)
   return tex
 }
 
 const DRUM_MATS = {
   // 不锈钢滚筒：亮银，不再用深灰/黑色桶底
-  base: new THREE.MeshStandardMaterial({ color: 0xc5ced6, roughness: 0.28, metalness: 0.92 }),
+  base: new THREE.MeshStandardMaterial({ color: 0xc5ced6, roughness: 0.53, metalness: 0.74 }),
   lip: new THREE.MeshStandardMaterial({ color: 0xe4ebf1, roughness: 0.18, metalness: 0.95 }),
   x: new THREE.MeshStandardMaterial({
     color: 0xef4444,
@@ -829,18 +829,18 @@ function buildDrumInterior(group, facing, doorR, isDryer) {
     new THREE.MeshStandardMaterial({
       map: perf,
       color: 0xffffff,
-      roughness: 0.34,
-      metalness: 0.86,
+      roughness: 0.52,
+      metalness: 0.72,
       side: THREE.DoubleSide
     })
   )
   shell.rotation.z = Math.PI / 2
   shell.position.x = -facing * 0.055
   drum.add(shell)
-  const lifterMat = new THREE.MeshStandardMaterial({ color: 0xd5dee6, roughness: 0.35, metalness: 0.75 })
+  const lifterMat = new THREE.MeshStandardMaterial({ color: 0x9aa7af, roughness: 0.58, metalness: 0.72 })
   for (let i = 0; i < 3; i++) {
     const a = (i / 3) * Math.PI * 2 + 0.4
-    const lifter = new THREE.Mesh(new THREE.BoxGeometry(0.19, 0.026, 0.035), lifterMat)
+    const lifter = new THREE.Mesh(GEO.lifter, lifterMat)
     lifter.position.set(-facing * 0.055, Math.sin(a) * doorR * 0.78, Math.cos(a) * doorR * 0.78)
     lifter.rotation.x = -a
     drum.add(lifter)
