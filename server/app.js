@@ -1163,16 +1163,17 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
   app.use('/api/*', async (c, next) => {
     const path = c.req.path
     const boardRead = isBoardRead(c)
+    const taskRead = isTaskRead(c)
     const occupancyRead = isOccupancyRead(c)
     const chatRead = isRead(c) && (path === '/api/messages' || path === '/api/messages/channels')
-    if (!boardRead && !occupancyRead && !chatRead) return next()
+    if (!boardRead && !occupancyRead && !chatRead && !taskRead) return next()
     const uid = await bearerUser(c, baseEnv)
+    if (taskRead && !uid) return next()
     const source = requestReadStore(c)
     const prepare = promise => { promise.catch(() => {}); return promise }
-    const site = prepare(getSiteConfig(source))
+    if (!taskRead) c.set('preparedReadSite', prepare(getSiteConfig(source)))
     const user = uid ? source.get('user:' + uid, null) : Promise.resolve(null)
     c.set('preparedReadUser', prepare(user))
-    c.set('preparedReadSite', site)
     if (uid) {
       prepare(source.get('access:user:' + uid, null))
       if (chatRead) {
@@ -1181,6 +1182,15 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
       }
     }
     const defaultBuilding = baseEnv.BUILDING_ID || 'b1'
+    if (taskRead) {
+      const bid = defaultBuilding
+      c.set('preparedTasks', {
+        snapshot: prepare(readMany(source, [[`tasks:${uid}`, []], [`mapping:${bid}`, null], [`machines:${bid}`, null],
+          [`occupancy:${bid}`, {}], [`operations:health:${bid}`, {}]])),
+        calibration: prepare(readCalibrationSettings(store, bid)),
+      })
+      return next()
+    }
     if (boardRead) {
       const building = c.req.query('building') || defaultBuilding
       c.set('preparedBoard', {
@@ -1899,11 +1909,8 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
       const userId = await bearerUser(c, baseEnv)
       if (!userId) return apiErr('unauthorized', '登录过期了，刷新一下', 401)
       const bid = baseEnv.BUILDING_ID || 'b1'
-      const [snapshot, calibration] = await Promise.all([
-        readMany(requestReadStore(c), [[`tasks:${userId}`, []], [`mapping:${bid}`, null], [`machines:${bid}`, null],
-          [`occupancy:${bid}`, {}], [`operations:health:${bid}`, {}]]),
-        readCalibrationSettings(store, bid),
-      ])
+      const prepared = c.get('preparedTasks')
+      const [snapshot, calibration] = await Promise.all([prepared.snapshot, prepared.calibration])
       const [saved, savedMapping, cachedBoard, taskOccupancy, health] = snapshot
       const nowMs = Date.now()
       const list = retainedTasks(saved, nowMs)

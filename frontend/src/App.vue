@@ -46,7 +46,7 @@
 </template>
 
 <script setup>
-import { computed, watch, ref, onUnmounted } from 'vue'
+import { computed, watch, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { showConfirmDialog, showToast } from 'vant'
 import { api } from './api'
@@ -58,6 +58,8 @@ import { useUserStore } from './stores/user'
 import { useDormStore } from './stores/dorm'
 import { assistantData } from './assistantData'
 import { communityAccessKey, communityViewCache } from './communityViewCache'
+import { removeDeletedTasks } from './removedTasks'
+import { taskQuery, taskSessionKey } from './taskQuery'
 
 const route = useRoute()
 const router = useRouter()
@@ -65,6 +67,7 @@ const userStore = useUserStore()
 const dorm = useDormStore()
 const privateSession = computed(() => `${userStore.user?.id || ''}:${userStore.token || ''}`)
 watch(() => communityAccessKey(userStore), (owner) => communityViewCache.setSession(owner), { immediate: true, flush: 'sync' })
+watch(() => taskSessionKey(userStore), (session) => taskQuery.setSession(session), { immediate: true, flush: 'sync' })
 let assistantWarmup
 watch(() => userStore.ready ? privateSession.value : '', () => {
   clearTimeout(assistantWarmup)
@@ -116,14 +119,16 @@ function onTab(name) {
 // 「洗完 3 小时内打开应用」时问一句「取到了吗」，点「我已取衣」就标记完成。
 // 只在 3 小时内问：超过 3 小时基本是忘了点，再弹就是打扰。
 const TAKE_WINDOW_MIN = 180
-const checked = ref(false)
+let checkedSession = ''
 
 async function checkTakeConfirm() {
-  if (checked.value || !userStore.ready || !userStore.isLoggedIn || route.path === '/task' || route.meta.full) return
-  checked.value = true
+  const session = taskSessionKey(userStore)
+  if (!session || checkedSession === session || route.path === '/task' || route.meta.full) return
+  checkedSession = session
   try {
-    const d = await api('/api/tasks')
-    const list = Array.isArray(d?.tasks) ? d.tasks : []
+    const snapshot = await taskQuery.read(session)
+    if (!taskQuery.isCurrent(session, snapshot) || route.path === '/task' || route.meta.full) return
+    const list = removeDeletedTasks(userStore.user.id, snapshot.tasks)
     // 挑最早结束、且还在 3 小时窗口内的那条
     const pending = list
       .filter((t) => !t.done && Number(t.overdueMin) > 0 && Number(t.overdueMin) <= TAKE_WINDOW_MIN)
@@ -142,12 +147,15 @@ async function checkTakeConfirm() {
       confirmButtonText: '我已取衣',
       cancelButtonText: '还没取',
     })
+    if (!taskQuery.isCurrent(session, snapshot) || route.path === '/task' || route.meta.full) return
     try {
       const result = await api(`/api/tasks/${encodeURIComponent(pending.id)}/take`, { method: 'POST', timeout: 10000 })
       if (result?.task?.id !== pending.id || result.task.done !== true) throw new Error('取衣结果待核对，请在「我的洗衣」查看')
+      taskQuery.markTaken(session, result.task)
+      if (session !== taskSessionKey(userStore)) return
       showToast('已确认取衣')
     } catch (error) {
-      showToast(error?.message || '取衣结果待核对，请在「我的洗衣」查看')
+      if (session === taskSessionKey(userStore)) showToast(error?.message || '取衣结果待核对，请在「我的洗衣」查看')
     }
   } catch {
     /* 用户点「还没取」或接口失败都不打扰 */
@@ -156,7 +164,7 @@ async function checkTakeConfirm() {
 
 // 登录态就绪后再检查一次（刷新页面时 bootstrap 是异步的）
 watch(
-  () => userStore.ready && userStore.isLoggedIn,
+  () => taskSessionKey(userStore),
   (v) => {
     if (v) checkTakeConfirm()
   },

@@ -53,8 +53,8 @@
     <div class="tasks">
       <div class="section-heading"><h2>近期洗衣</h2><span>{{ activeTasks.length }} 条登记</span></div>
       <div v-if="taskError" class="form-tip">{{ taskError }} <button @click="refresh(true)">重试</button></div>
-      <div v-if="loading && !tasks.length" class="empty text-dim">加载中…</div>
-      <div v-else-if="!activeTasks.length" class="empty text-dim">暂无近期洗衣登记</div>
+      <div v-if="!tasksLoaded && !taskError" class="empty text-dim" role="status">正在读取洗衣记录…</div>
+      <div v-else-if="tasksLoaded && !activeTasks.length" class="empty text-dim">暂无近期洗衣登记</div>
       <div v-for="t in activeTasks" :key="t.id" class="task-item card" :class="{ done: t.done }">
         <div class="ti-main">
           <div class="ti-name">{{ t.machineName || t.machineId }}</div>
@@ -69,10 +69,11 @@
             size="small"
             type="primary"
             :loading="takingId === t.id"
+            :disabled="showingTaskSnapshot"
             @click="take(t)"
           >我已取衣</van-button>
-          <van-button v-if="!t.done" class="pickup-button" size="small" plain @click="router.push({path:'/social',query:{task:t.id}})">请TA代取</van-button>
-          <van-button size="small" type="danger" plain @click="remove(t)">删除</van-button>
+          <van-button v-if="!t.done" class="pickup-button" size="small" plain :disabled="showingTaskSnapshot" @click="router.push({path:'/social',query:{task:t.id}})">请TA代取</van-button>
+          <van-button size="small" type="danger" plain :disabled="showingTaskSnapshot" @click="remove(t)">删除</van-button>
         </div>
       </div>
     </div>
@@ -81,10 +82,10 @@
     <section class="tasks history-tasks" aria-labelledby="history-title">
       <h2 id="history-title">历史洗衣记录</h2>
       <p class="form-tip">登记满 72 小时自动归档，满 336 小时自动清除。</p>
-      <p v-if="!taskHistory.length" class="form-tip">暂无历史记录</p>
+      <p v-if="tasksLoaded && !taskHistory.length" class="form-tip">暂无历史记录</p>
       <article v-for="t in taskHistory" :key="t.id" class="task-item card history-item">
         <div class="ti-main"><strong>{{ t.machineName || t.machineId }}</strong><p class="task-details">{{ formatTime(t.createdAt || t.startAt) }} · {{ t.done ? '已取衣' : '已归档 · 取衣情况未确认' }}</p><p v-if="t.note" class="task-note">备注：{{ t.note }}</p><p v-if="t.kind !== 'dryer'" class="task-details">消毒液：{{ t.useDisinfectant ? '使用' : '未使用' }} · 自清洁：{{ t.selfCleaned ? '已记录' : '未记录' }}</p></div>
-        <van-button size="small" type="danger" plain @click="remove(t)">删除</van-button>
+        <van-button size="small" type="danger" plain :disabled="showingTaskSnapshot" @click="remove(t)">删除</van-button>
       </article>
     </section>
     <!-- 机器选择弹窗 -->
@@ -112,6 +113,7 @@ import TaskDetailsForm from '../components/TaskDetailsForm.vue'
 import { WASHER_PROGRAMS, machineRemainingMinutes, registrationSnapshot, registrationDescription, registrationBody, createUserActionConfirmation } from '../taskRegistration'
 import { newerRunningMachine, taskTimingConflict } from '../taskTiming'
 import { rememberRemovedTask, removeDeletedTasks } from '../removedTasks'
+import { taskQuery, taskSessionKey } from '../taskQuery'
 import '../userActionConfirm.css'
 import { splitTaskHistory } from '../../../packages/core/task-retention.js'
 
@@ -120,7 +122,10 @@ const router = useRouter()
 const userStore = useUserStore()
 const dorm = useDormStore()
 
-const tasks = ref([])
+const initialTasks = taskQuery.peek(taskSessionKey(userStore))
+const tasks = ref(initialTasks ? removeDeletedTasks(userStore.user.id, initialTasks.tasks) : [])
+const tasksLoaded = ref(Boolean(initialTasks))
+const showingTaskSnapshot = ref(Boolean(initialTasks))
 const pickups = ref([])
 const board = ref(null)
 const machines = computed(() => filterDormFloors(board.value, dorm.code, dorm.buildings).flatMap((f) => (f.machines || []).map((m) => ({ ...m, floorCode: m.floorCode || f.code }))))
@@ -147,8 +152,7 @@ const partition = computed(() => splitTaskHistory(tasks.value, now.value))
 const activeTasks = computed(() => partition.value.activeTasks)
 const taskHistory = computed(() => partition.value.history)
 function formatTime(value) { const date = new Date(value); return Number.isFinite(date.getTime()) ? date.toLocaleString('zh-CN') : '登记时间未知' }
-let tasksPending = null
-const completedPickups = new Map()
+let taskRequest = 0
 let machinesPending = null
 let pickupsPending = null
 let disposed = false
@@ -164,6 +168,7 @@ function syncClock(serverTime, receivedAt = Date.now()) {
   }
   now.value = Date.now() + clockOffset
 }
+if (initialTasks) syncClock(initialTasks.serverNow, initialTasks.receivedAt)
 
 // 洗衣机时长白名单（与后端一致）
 const DURATIONS = WASHER_PROGRAMS
@@ -295,6 +300,7 @@ async function submit() {
   submitting.value = true
   try {
     await userStore.ensureAuth()
+    const session = taskSessionKey(userStore)
     const result = await confirmAction({
       read: () => ({ ...registrationSnapshot(selectedMachine.value, { mode: mode.value, minutes: minutes.value, program: program.value, programLabel: programLabel.value, note: note.value, useDisinfectant: useDisinfectant.value, selfCleaned: selfCleaned.value }), userId: userStore.user?.id || '', dorm: dorm.code, disposed }),
       describe: registrationDescription,
@@ -302,11 +308,13 @@ async function submit() {
       onChanged: () => showToast('机器或填写内容已变化，请检查后重新确认'),
     })
     if (result.status !== 'submitted') return
+    taskQuery.invalidate(session)
+    if (disposed || session !== taskSessionKey(userStore)) return
     showToast({ message: '已登记，提醒计时已保存', className: 'user-action-feedback' })
     note.value = ''
     useDisinfectant.value = false
     selfCleaned.value = false
-    await loadTasks()
+    void loadTasks({ quiet: true })
   } catch (e) {
     if (e?.message === NEED_LOGIN) router.push({ path: '/login', query: { to: '/task' } })
     else showToast(e?.message || '登记失败')
@@ -317,8 +325,8 @@ async function submit() {
 
 // 我已取衣：标记完成（不是删除，留一条记录）
 async function take(t) {
-  if (takingId.value || !canTake(t)) return
-  const owner = userStore.user?.id
+  if (takingId.value || showingTaskSnapshot.value || !canTake(t)) return
+  const session = taskSessionKey(userStore)
   takingId.value = t.id
   try {
     const result = await confirmAction({
@@ -334,14 +342,15 @@ async function take(t) {
       onChanged: () => showToast('登记状态已变化，请刷新后重新确认'),
     })
     if (result.status !== 'submitted') return
-    if (disposed || owner !== userStore.user?.id) return
     const receipt = result.value?.task
     if (receipt?.id !== t.id || receipt.done !== true) throw new Error('取衣结果待核对，正在刷新记录')
+    taskQuery.markTaken(session, receipt)
+    if (disposed || session !== taskSessionKey(userStore)) return
     const takenAt = receipt.takenAt || new Date().toISOString()
-    completedPickups.set(t.id, { owner, takenAt })
     const source = tasks.value.find(item => item.id === t.id)
-    if (source) Object.assign(source, { done: true, takenAt, takeState: 'taken' })
+    if (source) tasks.value = tasks.value.map(item => item.id === t.id ? { ...item, done: true, takenAt, takeState: 'taken' } : item)
     showToast('已标记完成')
+    void loadTasks({ quiet: true })
   } catch (e) {
     showToast(e?.message || '操作失败')
     if (!disposed && (e?.status >= 500 || !e?.status)) void loadTasks({ quiet: true })
@@ -352,9 +361,11 @@ async function take(t) {
 
 // 删除任务（契约 DELETE /api/tasks/:id）
 async function remove(t) {
+  if (showingTaskSnapshot.value) return
   try {
     await userStore.ensureAuth()
     const owner = userStore.user?.id
+    const session = taskSessionKey(userStore)
     const result = await confirmAction({
       read: () => ({ id: t.id, name: t.machineName, userId: userStore.user?.id || '', disposed }),
       describe: (snapshot) => ({ title: '删除登记', message: `${snapshot.name || '这台机器'}\n删除这条登记记录，并释放它对应的登记占用？机器远端状态不会随登记删除而变化。` }),
@@ -363,11 +374,11 @@ async function remove(t) {
     })
     if (result.status !== 'submitted') return
     rememberRemovedTask(owner, t.id)
-    if (disposed || owner !== userStore.user?.id) return
+    taskQuery.invalidate(session)
+    if (disposed || session !== taskSessionKey(userStore)) return
     tasks.value = tasks.value.filter((x) => x.id !== t.id)
     showToast('已删除')
-    if (tasksPending) await tasksPending
-    if (!disposed && owner === userStore.user?.id) void loadTasks({ quiet: true })
+    void loadTasks({ quiet: true })
   } catch (e) {
     showToast(e?.message || '删除失败')
   }
@@ -395,37 +406,33 @@ async function loadMachines(force = false) {
 
 // 拉取我的任务（契约 GET /api/tasks）
 async function loadTasks({ quiet = false } = {}) {
-  if (tasksPending) return tasksPending
-  tasksPending = (async () => {
+  const request = ++taskRequest
+  const session = taskSessionKey(userStore)
   loading.value = true
   try {
     await userStore.ensureAuth()
-    const owner = userStore.user?.id
-    const data = await api('/api/tasks')
-    if (disposed || owner !== userStore.user?.id) return
-    if (!Array.isArray(data.tasks)) throw new Error('洗衣记录格式有误，请重试')
-    tasks.value = removeDeletedTasks(owner, data.tasks).map(task => {
-      const receipt = completedPickups.get(task.id)
-      if (receipt?.owner !== owner) return task
-      if (task.done) { completedPickups.delete(task.id); return task }
-      return { ...task, done: true, takenAt: receipt.takenAt, takeState: 'taken' }
-    })
-    syncClock(data.serverNow)
+    if (disposed || session !== taskSessionKey(userStore)) return
+    const snapshot = await taskQuery.read(session)
+    if (disposed || request !== taskRequest || !taskQuery.isCurrent(session, snapshot)) return
+    tasks.value = removeDeletedTasks(userStore.user.id, snapshot.tasks)
+    syncClock(snapshot.serverNow, snapshot.receivedAt)
+    tasksLoaded.value = true
+    showingTaskSnapshot.value = false
     taskError.value = ''
   } catch (e) {
-    if (disposed) return
+    if (disposed || request !== taskRequest || session !== taskSessionKey(userStore)) return
+    if ([401, 403].includes(e?.status)) {
+      tasks.value = []
+      tasksLoaded.value = false
+      showingTaskSnapshot.value = false
+    }
     if (e?.message === NEED_LOGIN) router.replace({ path: '/login', query: { to: '/task' } })
     else {
       taskError.value = e?.message || '加载失败'
       if (!quiet) showToast(taskError.value)
     }
   } finally {
-    loading.value = false
-  }
-  })()
-  try { return await tasksPending } finally {
-    tasksPending = null
-    recheckTaskTiming()
+    if (!disposed && request === taskRequest) { loading.value = false; recheckTaskTiming() }
   }
 }
 
@@ -436,7 +443,7 @@ const conflictingObservation = computed(() => board.value?.updatedAt &&
 function recheckTaskTiming() {
   const at = Date.now()
   const observation = conflictingObservation.value
-  if (disposed || tasksPending || document.visibilityState !== 'visible' ||
+  if (disposed || loading.value || document.visibilityState !== 'visible' ||
       !observation || observation === lastRecheckedObservation || at - lastTimingRecheck < 15000) return
   lastRecheckedObservation = observation
   lastTimingRecheck = at

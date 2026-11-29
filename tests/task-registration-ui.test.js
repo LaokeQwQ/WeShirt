@@ -7,6 +7,7 @@ import * as policy from '../frontend/src/taskRegistration.js'
 import { newerRunningMachine, taskTimingConflict } from '../frontend/src/taskTiming.js'
 import { splitTaskHistory } from '../packages/core/task-retention.js'
 import { rememberRemovedTask, removeDeletedTasks } from '../frontend/src/removedTasks.js'
+import { createTaskQuery, taskSessionKey } from '../frontend/src/taskQueryCache.js'
 
 const { WASHER_PROGRAMS, machineRemainingMinutes, registrationSnapshot, registrationDescription, registrationBody, createUserActionConfirmation } = policy
 const after = (min) => new Date(Date.now() + min * 60000).toISOString()
@@ -114,9 +115,11 @@ test('登记、3D、巡检与机器卡片修改后Vue脚本和模板均可编译
   }
 })
 
-function taskPanel({ confirm, api } = {}) {
-  const user = reactive({ user: { id: 'u' }, ensureAuth: async () => {} })
-  return evaluate(sources.Task, { ...policy, newerRunningMachine, taskTimingConflict, splitTaskHistory, rememberRemovedTask, removeDeletedTasks, ref, computed, watch, document: { visibilityState: 'visible' }, onMounted() {}, onUnmounted() {}, useRoute: () => ({ query: {} }), useRouter: () => ({ push() {}, replace() {} }), useUserStore: () => user, useDormStore: () => ({ code: 'example', buildings: [] }), filterDormFloors: board => board?.floors || [], showToast() {}, showConfirmDialog: confirm || (async () => {}), api: api || (async () => ({ tasks: [] })), NEED_LOGIN: 'login', loadBoard: async () => ({ board: { floors: [] } }) }, '({ board, selected, mode, minutes, note, selfCleaned, selectProgram, submit, submitting, stateTextOf, canTake, reminderSource, take, remove, loadTasks, tasks, now })')
+function taskPanel({ confirm, api = async () => ({ tasks: [] }), query } = {}) {
+  const user = reactive({ user: { id: 'u' }, token: 'active-test-session', ready: true, ensureAuth: async () => {} })
+  const taskQuery = query || createTaskQuery(() => api('/api/tasks'))
+  taskQuery.setSession(taskSessionKey(user))
+  return evaluate(sources.Task, { ...policy, newerRunningMachine, taskTimingConflict, splitTaskHistory, rememberRemovedTask, removeDeletedTasks, taskQuery, taskSessionKey, ref, computed, watch, document: { visibilityState: 'visible' }, onMounted() {}, onUnmounted() {}, useRoute: () => ({ query: {} }), useRouter: () => ({ push() {}, replace() {} }), useUserStore: () => user, useDormStore: () => ({ code: 'example', buildings: [] }), filterDormFloors: board => board?.floors || [], showToast() {}, showConfirmDialog: confirm || (async () => {}), api, NEED_LOGIN: 'login', loadBoard: async () => ({ board: { floors: [] } }) }, '({ board, selected, mode, minutes, note, selfCleaned, selectProgram, submit, submitting, stateTextOf, canTake, reminderSource, take, remove, loadTasks, showingTaskSnapshot, tasks, now })')
 }
 
 test('真实Task提交先确认：取消保留备注/标记且不调用API；明确桶自洁只写一次6分钟', async () => {
@@ -230,10 +233,12 @@ test('并发轮询和重新进入页面时，已删除登记不会被旧任务�
   const old = { id: 'deleted', machineId: 'washer', startAt: after(-20) }
   const next = { id: 'new-cycle', machineId: 'washer', startAt: after(0) }
   const delayed = deferred()
+  const refreshed = deferred()
   let reads = 0
   const api = async (_, options) => {
     if (options?.method === 'DELETE') return { ok: true }
     if (++reads === 1) return delayed.promise
+    if (reads === 2) return refreshed.promise
     return { tasks: [old, next] }
   }
   const panel = taskPanel({ api })
@@ -242,13 +247,77 @@ test('并发轮询和重新进入页面时，已删除登记不会被旧任务�
   const deletion = panel.remove(old)
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(panel.tasks.value, [])
-  delayed.resolve({ tasks: [old, next] })
+  assert.equal(reads, 2, '删除后立即发出新读取，无需等旧轮询结束')
+  refreshed.resolve({ tasks: [old, next] })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(panel.tasks.value.map(row => row.id), [next.id])
+  delayed.resolve({ tasks: [old] })
   await Promise.all([read, deletion])
   assert.deepEqual(panel.tasks.value.map(row => row.id), [next.id])
   const reopened = taskPanel({ api })
   await reopened.loadTasks()
   assert.deepEqual(reopened.tasks.value.map(row => row.id), [next.id])
   assert.deepEqual(removeDeletedTasks('another-user', [old]), [old])
+})
+
+test('已读取的洗衣记录先用于展示，打开任务页仍重新验证，快照不能直接发起取衣', async () => {
+  const old = { id: 'cached-task', machineId: 'washer', startAt: after(-20), endAt: after(-1), takeState: 'pending' }
+  const request = deferred()
+  let reads = 0
+  let writes = 0
+  const cache = createTaskQuery(async () => ++reads === 1 ? { tasks: [old] } : request.promise)
+  const session = taskSessionKey({ ready: true, user: { id: 'u' }, token: 'active-test-session' })
+  cache.setSession(session)
+  await cache.read(session)
+
+  const panel = taskPanel({ query: cache, api: async () => { writes++; return {} } })
+  assert.deepEqual(panel.tasks.value.map(row => row.id), [old.id])
+  assert.equal(panel.showingTaskSnapshot.value, true)
+  const reload = panel.loadTasks()
+  await panel.take(old)
+  assert.equal(reads, 2)
+  assert.equal(writes, 0)
+  request.resolve({ tasks: [] })
+  await reload
+  assert.deepEqual(panel.tasks.value, [])
+  assert.equal(panel.showingTaskSnapshot.value, false)
+})
+
+test('提醒与任务页共用读取，成功取衣和换票据阻止旧读取恢复旧状态', async () => {
+  let now = 0
+  const results = []
+  const cache = createTaskQuery(() => {
+    const work = deferred(); results.push(work); return work.promise
+  }, { now: () => now })
+  const user = { ready: true, user: { id: 'A' }, token: 'one' }
+  const session = taskSessionKey(user)
+  cache.setSession(session)
+  const checking = cache.read(session)
+  assert.equal(cache.read(session), checking)
+  const task = { id: 'take', done: false }
+  results[0].resolve({ tasks: [task] })
+  const old = await checking
+  assert.equal(cache.peek(session), old)
+  now += 20000
+  assert.equal(cache.peek(session), null)
+
+  const beforeTake = cache.read(session)
+  cache.markTaken(session, { id: task.id, done: true, takenAt: '2026-01-01T00:00:00Z' })
+  assert.equal(cache.isCurrent(session, old), false)
+  const afterTake = cache.read(session)
+  results[1].resolve({ tasks: [task] })
+  assert.equal(await beforeTake, null)
+  results[2].resolve({ tasks: [task] })
+  assert.equal((await afterTake).tasks[0].done, true)
+
+  const outstanding = cache.read(session)
+  const newSession = taskSessionKey({ ...user, token: 'two' })
+  cache.setSession(newSession)
+  assert.equal(cache.peek(session), null)
+  assert.equal(cache.peek(newSession), null)
+  assert.equal(await cache.read(session), null)
+  results[3].resolve({ tasks: [task] })
+  assert.equal(await outstanding, null)
 })
 
 test('公共机器卡片在账号恢复期间不登记或收藏，验证就绪后恢复操作', async () => {
