@@ -1,7 +1,7 @@
 // 可注入请求实现，浏览器与 node:test 共用相同的缓存/并发规则。
 export function createBoardQuery(request, { ttlMs = 5000, cooldownMs = 5000, now = Date.now } = {}) {
   const entries = new Map()
-  return function loadBoard({ force = false, dorm = '' } = {}) {
+  function loadBoard({ force = false, dorm = '' } = {}) {
     if (dorm && !/^[a-z][a-z0-9_-]{0,31}$/.test(dorm)) return Promise.reject(new Error('请选择有效的住宿楼'))
     if (!entries.has(dorm)) entries.set(dorm, { cached: null, cachedAt: 0, inflight: null, retryAt: 0, lastError: null })
     const entry = entries.get(dorm)
@@ -27,6 +27,8 @@ export function createBoardQuery(request, { ttlMs = 5000, cooldownMs = 5000, now
     }).finally(() => { entry.inflight = null })
     return entry.inflight
   }
+  loadBoard.peek = (dorm) => entries.get(dorm)?.cached || null
+  return loadBoard
 }
 
 // Use server-reported age plus local elapsed time, not the phone's wall clock.

@@ -9,6 +9,7 @@ const maxValueBytes = 25 * 1024 * 1024
 const chunkChars = 65_000
 const maxParts = 512
 const pageSize = 100
+export const siteReadBatchSize = 16
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 const isSecret = value => typeof value === 'string' && /^[\x21-\x7e]{32,512}$/.test(value)
 const isKey = (value, allowEmpty = false) => typeof value === 'string' && (allowEmpty || value.length > 0) &&
@@ -46,6 +47,12 @@ function serialize(value) {
   throw siteStoreUnavailable()
 }
 
+export function readMany(store, entries) {
+  return typeof store.getMany === 'function'
+    ? store.getMany(entries)
+    : Promise.all(entries.map(([key, fallback]) => store.get(key, fallback)))
+}
+
 /** Split serialized JSON at Unicode boundaries, accounting for HTTP JSON escaping. */
 export function splitSiteStoreValue(value) {
   const text = serialize(value)
@@ -80,7 +87,7 @@ export function createRemoteSiteStore({ url, secret, fetch: fetcher = globalThis
 
     // Repeat transient reads once. A timed-out mutation may have committed and
     // replaying it could overwrite another writer's newer record.
-    const read = ['get', 'read_chunk', 'list_keys'].includes(payload.op)
+    const read = ['get', 'get_many', 'read_chunk', 'list_keys'].includes(payload.op)
     const deadline = Date.now() + 8000
     for (let attempt = 0; ; attempt++) {
       const controller = new AbortController()
@@ -111,14 +118,15 @@ export function createRemoteSiteStore({ url, secret, fetch: fetcher = globalThis
     }
   }
 
-  async function read(key) {
-    const first = await call({ op: 'get', key })
+  async function readResult(key, first, { batch = false } = {}) {
     if (first?.found !== true) {
       if (first?.found === false) return first
       throw siteStoreUnavailable()
     }
     if (Object.hasOwn(first, 'value')) return { found: true, value: validateRecord(key, first.value) }
     if (first.chunked !== true) throw siteStoreUnavailable()
+    // A record may be individually small but omitted to keep a batch bounded.
+    if (batch) return read(key)
     const chunks = []
     let offset = 0, digest = null, bytes = 0
     while (offset !== null) {
@@ -136,12 +144,30 @@ export function createRemoteSiteStore({ url, secret, fetch: fetcher = globalThis
     try { value = JSON.parse(chunks.join('')) } catch { throw siteStoreUnavailable() }
     return { found: true, value: validateRecord(key, value) }
   }
+  async function read(key) {
+    return readResult(key, await call({ op: 'get', key }))
+  }
 
   return {
     async get(key, fallback = null) {
       checkKey(key)
       const result = await read(key)
       return result.found ? result.value : fallback
+    },
+    async getMany(entries) {
+      const values = []
+      for (let start = 0; start < entries.length; start += siteReadBatchSize) {
+        const part = entries.slice(start, start + siteReadBatchSize)
+        const keys = part.map(([key]) => { checkKey(key); return key })
+        const rows = keys.length === 1 ? [await call({ op: 'get', key: keys[0] })] : await call({ op: 'get_many', keys })
+        if (!Array.isArray(rows) || rows.length !== part.length) throw siteStoreUnavailable()
+        const received = await Promise.all(part.map(async ([key, fallback = null], index) => {
+          const row = await readResult(key, rows[index], { batch: keys.length > 1 })
+          return row.found ? row.value : fallback
+        }))
+        values.push(...received)
+      }
+      return values
     },
     async put(key, value) {
       checkKey(key)
@@ -232,7 +258,11 @@ export function createSiteStoreHttpHandler({ rdb, secret, importSecret } = {}) {
         return failure(400, 'bad_param')
       args = { p_id: body.id, p_parts: body.parts, p_key: body.key, p_import: importing }
     } else if (!runtime) return failure(403, 'import_only')
-    else if (body.op === 'list_keys') {
+    else if (body.op === 'get_many') {
+      if (!Array.isArray(body.keys) || body.keys.length < 1 || body.keys.length > siteReadBatchSize ||
+        !body.keys.every(key => isKey(key))) return failure(400, 'bad_param')
+      args = { p_keys: body.keys }
+    } else if (body.op === 'list_keys') {
       if (!isKey(body.prefix, true) || body.after !== null && !isKey(body.after) ||
         !Number.isInteger(body.limit) || body.limit < 1 || body.limit > pageSize) return failure(400, 'bad_param')
       args = { p_prefix: body.prefix, p_after: body.after, p_limit: body.limit }

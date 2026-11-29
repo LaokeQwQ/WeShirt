@@ -1,9 +1,9 @@
-import { ref, watch, onMounted, onUnmounted } from 'vue'
+import { ref, shallowRef, watch, onMounted, onUnmounted } from 'vue'
 import { loadBoard } from './boardQuery'
 
 // 楼栋切换即清空旧视图；迟到响应只可写回发起时的楼栋。
 export function useDormBoard(dorm) {
-  const sourceBoard = ref(null)
+  const sourceBoard = shallowRef(null)
   const error = ref('')
   const refreshing = ref(false)
   const now = ref(Date.now())
@@ -39,11 +39,23 @@ export function useDormBoard(dorm) {
   }
   function onVisibility() {
     stop()
-    if (!document.hidden) { now.value = Date.now(); load(true); clock = setInterval(() => { now.value = Date.now() }, 1000); schedule() }
+    if (!document.hidden) { load(true); startClock() }
   }
   function onResume() { if (!document.hidden) { load(true); schedule() } }
-  watch(() => dorm.code, () => { sourceBoard.value = null; error.value = ''; failures = 0; load() }, { immediate: true })
-  onMounted(() => { onVisibility(); document.addEventListener('visibilitychange', onVisibility); window.addEventListener('online', onResume); window.addEventListener('pageshow', onResume) })
-  onUnmounted(() => { disposed = true; stop(); document.removeEventListener('visibilitychange', onVisibility); window.removeEventListener('online', onResume); window.removeEventListener('pageshow', onResume) })
+  function onPageShow(event) { if (event.persisted) onResume() }
+  function startClock() {
+    if (document.hidden) return
+    now.value = Date.now()
+    clock = setInterval(() => { now.value = Date.now() }, 5000)
+    schedule()
+  }
+  watch(() => dorm.code, (code) => {
+    sourceBoard.value = code ? loadBoard.peek(code)?.board || null : null
+    error.value = ''; failures = 0
+    refreshing.value = Boolean(code && pending.has(code))
+    if (code) load()
+  }, { immediate: true, flush: 'sync' })
+  onMounted(() => { startClock(); document.addEventListener('visibilitychange', onVisibility); window.addEventListener('online', onResume); window.addEventListener('pageshow', onPageShow) })
+  onUnmounted(() => { disposed = true; stop(); document.removeEventListener('visibilitychange', onVisibility); window.removeEventListener('online', onResume); window.removeEventListener('pageshow', onPageShow) })
   return { sourceBoard, error, refreshing, now, load }
 }

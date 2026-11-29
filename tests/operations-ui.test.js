@@ -5,6 +5,7 @@ import { ref, computed, watch, nextTick, reactive } from 'vue'
 import { parse, compileScript, compileTemplate } from '@vue/compiler-sfc'
 import { createMessageHold } from '../frontend/src/messageHold.js'
 import { createChannelReadTracker, visibleChannelMessageIds } from '../frontend/src/channelReadTracker.js'
+import { communityAccessKey, createCommunityViewCache } from '../frontend/src/communityViewCache.js'
 
 const sources = Object.fromEntries(await Promise.all([
   ['admin', '../frontend/src/components/AdminOperations.vue'],
@@ -14,6 +15,7 @@ const sources = Object.fromEntries(await Promise.all([
 
 function evaluate(source, bindings, returned) {
   const script = source.match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import[^\n]*\n/gm, '')
+  if (source === sources.messages) bindings = { communityAccessKey, communityViewCache: createCommunityViewCache(), ...bindings }
   return new Function(...Object.keys(bindings), script + '\nreturn ' + returned)(...Object.values(bindings))
 }
 const base = { ref, computed, watch, onMounted() {}, onUnmounted() {}, showToast() {}, showConfirmDialog: async () => {} }
@@ -329,4 +331,54 @@ test('频道首次加载和错误不会误报为空，真实空列表只在读�
   page.reject(new Error('offline'))
   await refreshing
   assert.equal(panel.messages.value[0].id, 'current')
+})
+
+test('频道详情首屏不等待目录请求，返回频道立即显示缓存且权限变化清空内容', async () => {
+  const dorm = reactive({ code: 'guiyuan', buildings: [] })
+  const route = reactive({ query: { channel: 'guiyuan' } })
+  const user = loggedInUser()
+  user.token = 'session-a'
+  user.user.dormBuilding = 'guiyuan'
+  const cache = createCommunityViewCache()
+  let directory = deferred()
+  const pages = []
+  const panel = evaluate(sources.messages, {
+    ...messageBase, communityViewCache: cache, useRoute: () => route, useRouter: () => ({ push() {}, replace() {} }),
+    useDormStore: () => dorm, useUserStore: () => user, loadBoard: async () => ({ board: { floors: [] } }),
+    api: (path) => {
+      if (path === '/api/messages/channels') return directory.promise
+      if (path === '/api/messages/notices') return Promise.resolve({ notices: [] })
+      const response = deferred(); pages.push(response); return response.promise
+    },
+  }, '({ currentChannel, load, loadChannels, messages })')
+
+  assert.equal(pages.length, 1, '详情请求与目录请求并行')
+  const samePage = panel.load()
+  assert.equal(pages.length, 1, '同一频道首屏只发一次请求')
+  pages[0].resolve({ channel: 'guiyuan', messages: [{ id: 'previous' }] })
+  await samePage
+  assert.equal(panel.currentChannel.value, null, '目录确认前不展示未知频道的内容')
+  const loaded = panel.loadChannels()
+  directory.resolve({ channels: [{ code: 'guiyuan', name: '桂园' }] })
+  await loaded
+  assert.equal(panel.messages.value[0].id, 'previous')
+
+  route.query = {}
+  await nextTick()
+  route.query = { channel: 'guiyuan' }
+  await nextTick()
+  assert.equal(panel.messages.value[0].id, 'previous', '正在后台刷新时仍可直接渲染上次内容')
+  assert.equal(pages.length, 2)
+
+  directory = deferred()
+  user.user.dormBuilding = 'liuyuan'
+  await nextTick()
+  assert.deepEqual(panel.messages.value, [])
+  assert.equal(panel.currentChannel.value, null)
+  pages[1].resolve({ channel: 'guiyuan', messages: [{ id: 'late-previous-dorm' }] })
+  pages[2].reject(Object.assign(Error('无访问权限'), { status: 403 }))
+  directory.resolve({ channels: [{ code: 'liuyuan', name: '柳园' }] })
+  await nextTick(); await nextTick()
+  assert.deepEqual(panel.messages.value, [])
+  assert.equal(cache.peek(communityAccessKey(user), JSON.stringify(['guiyuan', ''])), null)
 })

@@ -12,11 +12,16 @@ function createBridge(rows, beforeGet = async () => {}) {
   return createPagesHandler({ fetch: async (url, options) => {
     assert.equal(String(url), storageEnv.SITE_STORE_URL)
     assert.equal(new Headers(options.headers).get('authorization'), 'Bearer ' + storageEnv.SITE_STORE_SECRET)
-    const { op, key, value, prefix } = JSON.parse(options.body)
+    const { op, key, keys, value, prefix } = JSON.parse(options.body)
+    const read = async key => {
+      await beforeGet(key)
+      return rows.has(key) ? { found: true, value: rows.get(key) } : { found: false }
+    }
     let result
     if (op === 'get') {
-      await beforeGet(key)
-      result = rows.has(key) ? { found: true, value: rows.get(key) } : { found: false }
+      result = await read(key)
+    } else if (op === 'get_many') {
+      result = await Promise.all(keys.map(read))
     } else if (op === 'put') {
       rows.set(key, value)
       result = true
@@ -135,6 +140,8 @@ test('transient CloudBase board read failure can reuse a same-dorm public catalo
   assert.doesNotMatch(JSON.stringify(output), /fixture-private/)
   assert.equal((await read('liuyuan')).status, 503)
   assert.equal((await read('guiyuan', { authorization: 'Bearer test' })).status, 503)
+  rows.set('meta:site', { buildings: [{ code: 'guiyuan', name: '测试楼', enabled: false }] })
+  assert.equal((await read('guiyuan')).status, 400, 'a fresh site policy overrides any warm fallback')
 })
 
 test('Pages rejects missing CloudBase configuration without using a KV binding', async () => {

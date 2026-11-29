@@ -3,11 +3,8 @@
 // 由全局守卫引导到 /login；看板/大屏/留言板公开可看。
 import { createRouter, createWebHashHistory } from 'vue-router'
 import Board from './views/Board.vue'
-import Display from './views/Display.vue'
 import Task from './views/Task.vue'
-import Settings from './views/Settings.vue'
 import Messages from './views/Messages.vue'
-import Admin from './views/Admin.vue'
 import Login from './views/Login.vue'
 
 // 3D 场景依赖 three（~600KB），按需加载，避免拖慢其他页面
@@ -23,11 +20,11 @@ const routes = [
   // 默认首页 = 3D 洗衣房（只读可看；要登记/排队会引导登录）
   { path: '/', name: 'room3d', component: Room3D, meta: { title: '3D 洗衣房' } },
   { path: '/list', name: 'board', component: Board, meta: { title: '看板' } },
-  { path: '/display', name: 'display', component: Display, meta: { title: '大屏', full: true } },
+  { path: '/display', name: 'display', component: () => import('./views/Display.vue'), meta: { title: '大屏', full: true } },
   { path: '/task', name: 'task', component: Task, meta: { title: '我的洗衣', login: true } },
-  { path: '/settings', name: 'settings', component: Settings, meta: { title: '设置', login: true } },
+  { path: '/settings', name: 'settings', component: () => import('./views/Settings.vue'), meta: { title: '设置', login: true } },
   { path: '/board', name: 'messages', component: Messages, meta: { title: '留言板' } },
-  { path: '/admin', name: 'admin', component: Admin, meta: { title: '管理', full: true } },
+  { path: '/admin', name: 'admin', component: () => import('./views/Admin.vue'), meta: { title: '管理', full: true } },
   {
     path: '/admin/users',
     name: 'admin-users',
