@@ -3,9 +3,6 @@
 // 由全局守卫引导到 /login；看板/大屏/留言板公开可看。
 import { createRouter, createWebHashHistory } from 'vue-router'
 import Board from './views/Board.vue'
-import Task from './views/Task.vue'
-import Messages from './views/Messages.vue'
-import Login from './views/Login.vue'
 
 // 3D 场景依赖 three（~600KB），按需加载，避免拖慢其他页面
 import Room3D from './views/RoomEntry.vue'
@@ -16,14 +13,14 @@ const routes = [
   { path: '/inspection', name: 'inspection', component: () => import('./views/Inspection.vue'), meta: { title: '楼栋巡检', login: true } },
   { path: '/social', name: 'social', component: () => import('./views/Social.vue'), meta: { title: '朋友与代取' } },
   { path: '/assistant', name: 'assistant', component: () => import('./views/Assistant.vue'), meta: { title: '洗衣助手', login: true } },
-  { path: '/login', name: 'login', component: Login, meta: { title: '登录', full: true } },
+  { path: '/login', name: 'login', component: () => import('./views/Login.vue'), meta: { title: '登录', full: true } },
   // 默认首页 = 3D 洗衣房（只读可看；要登记/排队会引导登录）
   { path: '/', name: 'room3d', component: Room3D, meta: { title: '3D 洗衣房' } },
   { path: '/list', name: 'board', component: Board, meta: { title: '看板' } },
   { path: '/display', name: 'display', component: () => import('./views/Display.vue'), meta: { title: '大屏', full: true } },
-  { path: '/task', name: 'task', component: Task, meta: { title: '我的洗衣', login: true } },
+  { path: '/task', name: 'task', component: () => import('./views/Task.vue'), meta: { title: '我的洗衣', login: true } },
   { path: '/settings', name: 'settings', component: () => import('./views/Settings.vue'), meta: { title: '设置', login: true } },
-  { path: '/board', name: 'messages', component: Messages, meta: { title: '留言板' } },
+  { path: '/board', name: 'messages', component: () => import('./views/Messages.vue'), meta: { title: '留言板' } },
   { path: '/admin', name: 'admin', component: () => import('./views/Admin.vue'), meta: { title: '管理', full: true } },
   {
     path: '/admin/users',

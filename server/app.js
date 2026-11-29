@@ -1082,7 +1082,7 @@ async function runSyncOnce(env, store, opts = {}) {
 // ─────────────────────────────────────────────────────────────
 // createApp 工厂
 // ─────────────────────────────────────────────────────────────
-export function createApp({ store, env, mobile = {}, moderation: moderationOptions = {} }) {
+export function createApp({ store, env, mobile = {}, moderation: moderationOptions = {}, readOnly = false }) {
   if (!store) throw new Error('createApp 需要 store')
   env = env || {}
 
@@ -1093,7 +1093,17 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
   const adminAccessCodes = createAdminAccessCodes({ atomicStore: mobileAtomicStore, authSecret: env.AUTH_SECRET })
   const mobileAuth = createMobileAuth({ store, env, atomicStore: mobileAtomicStore, identityProvider: mobile.identityProvider, now: mobile.now })
   const mobilePush = createMobilePush({store,env,atomicStore:mobileAtomicStore,...(mobile.pushTransports?{transports:mobile.pushTransports}:{})})
-  app.use('/api/*', async (c, next) => { c.set('mobileAuthService', mobileAuth); await next() })
+  app.use('/api/*', async (c, next) => {
+    c.set('mobileAuthService', mobileAuth)
+    // This callback only runs after the opaque session and token are verified.
+    if (isPrivateBatchRead(c)) c.set('readMobileAccessProfile', uid => preparePrivateRead(c, uid))
+    if (isRead(c) && c.req.path === '/api/auth/me') c.set('readMobileAccessProfile', uid => {
+      const profile = store.get('user:' + uid, null)
+      c.set('preparedMobileProfile', profile)
+      return profile
+    })
+    await next()
+  })
   // CORS：前端（Vite 5173 / 独立静态站）跨域访问 API 必须放行
   app.use(
     '*',
@@ -1111,8 +1121,10 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
   const isBoardRead = c => isRead(c) && c.req.path === '/api/machines'
   const isOccupancyRead = c => isRead(c) && c.req.path === '/api/occupancy'
   const isTaskRead = c => isRead(c) && c.req.path === '/api/tasks'
+  const isPermissionRead = c => isRead(c) && c.req.path === '/api/user/permissions'
+  const isPrivateBatchRead = c => isTaskRead(c) || isPermissionRead(c)
   const isCommunityRead = c => isRead(c) && c.req.path.startsWith('/api/messages')
-  const requestReadStore = c => isPickupRequest(c) || isTaskRead(c) || isBoardRead(c) || isOccupancyRead(c) || isCommunityRead(c) ? communitySnapshot(c,store).store : store
+  const requestReadStore = c => isPickupRequest(c) || isPrivateBatchRead(c) || isBoardRead(c) || isOccupancyRead(c) || isCommunityRead(c) ? communitySnapshot(c,store).store : store
   const authenticateRequest = async c => {
     const prepared = c.get('preparedReadUser')
     if (prepared) return prepared
@@ -1158,20 +1170,43 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
     [`machines:${building}`, null], ['meta:sync', {}], [`faults:${building}`, {}],
     [`mapping:${building}`, null], [`operations:health:${building}`, {}], [`occupancy:${building}`, {}],
   ]
+  const prepare = promise => { promise.catch(() => {}); return promise }
+  function preparePrivateRead(c, uid) {
+    const existing = c.get('pendingPrivateProfile')
+    if (existing) return existing
+    const source = requestReadStore(c)
+    const user = prepare(source.get('user:' + uid, null))
+    c.set('pendingPrivateProfile', user)
+    prepare(source.get('access:user:' + uid, null))
+    if (isPermissionRead(c)) {
+      prepare(source.get('meta:siteAdmins', []))
+      c.set('preparedReadSite', prepare(getSiteConfig(source)))
+      return user
+    }
+    const bid = baseEnv.BUILDING_ID || 'b1'
+    c.set('preparedTasks', {
+      snapshot: prepare(readMany(source, [[`tasks:${uid}`, []], [`mapping:${bid}`, null], [`machines:${bid}`, null],
+        [`occupancy:${bid}`, {}], [`operations:health:${bid}`, {}], ['meta:sync', {}]])),
+      calibration: prepare(readCalibrationSettings(store, bid)),
+    })
+    return user
+  }
   // Begin display and policy reads together. Obtain any runtime credentials
   // separately when background synchronization actually uses them.
   app.use('/api/*', async (c, next) => {
     const path = c.req.path
     const boardRead = isBoardRead(c)
-    const taskRead = isTaskRead(c)
+    const privateRead = isPrivateBatchRead(c)
     const occupancyRead = isOccupancyRead(c)
     const chatRead = isRead(c) && (path === '/api/messages' || path === '/api/messages/channels')
-    if (!boardRead && !occupancyRead && !chatRead && !taskRead) return next()
+    if (!boardRead && !occupancyRead && !chatRead && !privateRead) return next()
     const uid = await bearerUser(c, baseEnv)
-    if (taskRead && !uid) return next()
+    if (privateRead) {
+      if (uid) c.set('preparedReadUser', preparePrivateRead(c, uid))
+      return next()
+    }
     const source = requestReadStore(c)
-    const prepare = promise => { promise.catch(() => {}); return promise }
-    if (!taskRead) c.set('preparedReadSite', prepare(getSiteConfig(source)))
+    c.set('preparedReadSite', prepare(getSiteConfig(source)))
     const user = uid ? source.get('user:' + uid, null) : Promise.resolve(null)
     c.set('preparedReadUser', prepare(user))
     if (uid) {
@@ -1182,22 +1217,13 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
       }
     }
     const defaultBuilding = baseEnv.BUILDING_ID || 'b1'
-    if (taskRead) {
-      const bid = defaultBuilding
-      c.set('preparedTasks', {
-        snapshot: prepare(readMany(source, [[`tasks:${uid}`, []], [`mapping:${bid}`, null], [`machines:${bid}`, null],
-          [`occupancy:${bid}`, {}], [`operations:health:${bid}`, {}]])),
-        calibration: prepare(readCalibrationSettings(store, bid)),
-      })
-      return next()
-    }
     if (boardRead) {
       const building = c.req.query('building') || defaultBuilding
       c.set('preparedBoard', {
         building, snapshot: prepare(readMany(store, boardEntries(building))),
         // Reading a new calibration document may initialize it. Only prefetch
         // the deployment's own partition before confirming a board exists.
-        calibration: building === defaultBuilding ? prepare(readCalibrationSettings(store, building)) : null,
+        calibration: building === defaultBuilding ? prepare(readCalibrationSettings(store, building, { readOnly })) : null,
       })
     } else if (occupancyRead) {
       const building = c.req.query('building') || defaultBuilding
@@ -1253,6 +1279,7 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
   }
 
   async function refreshIfStale(c, entry, meta = null, readRuntime = null) {
+    if (readOnly) return false
     const hasBoard = Boolean(entry && entry.board)
     meta = (meta ?? await store.get('meta:sync', null).catch(() => null)) || {}
     const now = Date.now()
@@ -1299,12 +1326,9 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
   // 只要用户打开任意需要看板的页面，就顺带把同步推一下。
   // 之前只有 /api/machines 会触发，用户直接进「我的洗衣」就永远不触发，
   // 表现就是「洗完没人提醒」。
-  function kickSync(c, cachedEntry, readRuntime) {
-    const entry = cachedEntry === undefined ? store.get(`machines:${env.BUILDING_ID || 'b1'}`, null) : Promise.resolve(cachedEntry)
+  function kickSync(c, entry, meta, readRuntime) {
     const ctx = execCtxOf(c)
-    const job = entry
-      .then((e) => refreshIfStale(c, e, null, readRuntime))
-      .catch(() => null)
+    const job = refreshIfStale(c, entry, meta, readRuntime).catch(() => null)
     if (ctx && typeof ctx.waitUntil === 'function') {
       try {
         ctx.waitUntil(job)
@@ -1773,10 +1797,9 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
     try {
       const userId = await bearerUser(c, env)
       if (!userId) return apiErr('unauthorized', '登录过期了，刷新一下', 401)
-      // 查不到就重建（不再返回 404）：见 getUserOrRebuild 注释
-      const user = await getUserOrRebuild(store, userId)
+      const user = await (c.get('preparedMobileProfile') || getUserOrRebuild(store, userId))
       if (user.transient) return apiErr('account_out_of_sync', '账号资料正在同步，请稍后重试，当前昵称将保留', 409)
-      return json({ user: publicUser(user) })
+      return json({ user: publicUser({ ...user, nick: user.nick || '同学' }) })
     } catch (e) {
       if (e?.code === 'site_store_unavailable') throw e
       return apiErr('internal', '服务暂时不可用，请稍后重试', 500)
@@ -1809,7 +1832,7 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
         return apiErr('board_unavailable', '看板正在同步，稍后再试', 503)
       }
       // 二次确认「已恢复」的机器：海乐仍报故障时，看板改成可再上报，不继续当故障机
-      const calibration = await (!refreshed && pendingCalibration || readCalibrationSettings(store, buildingId))
+      const calibration = await (!refreshed && pendingCalibration || readCalibrationSettings(store, buildingId, { readOnly }))
       const slotMap = savedMapping?.mapping || {}
       const map = overrides && typeof overrides === 'object' ? overrides : {}
       let board = applyMachineHealth(projectCalibratedBoard(entry.board, calibration, { mapping: slotMap }), health)
@@ -1911,7 +1934,7 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
       const bid = baseEnv.BUILDING_ID || 'b1'
       const prepared = c.get('preparedTasks')
       const [snapshot, calibration] = await Promise.all([prepared.snapshot, prepared.calibration])
-      const [saved, savedMapping, cachedBoard, taskOccupancy, health] = snapshot
+      const [saved, savedMapping, cachedBoard, taskOccupancy, health, sync] = snapshot
       const nowMs = Date.now()
       const list = retainedTasks(saved, nowMs)
       if (Array.isArray(saved) && list.length !== saved.length) {
@@ -1920,7 +1943,7 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
       }
       // A post-registration reload must return the saved task immediately;
       // stale upstream synchronization and notification delivery run separately.
-      kickSync(c, cachedBoard, () => loadSiteRuntime(store, baseEnv))
+      kickSync(c, cachedBoard, sync, () => loadSiteRuntime(store, baseEnv))
       const healthyBoard = cachedBoard?.board && applyMachineHealth(cachedBoard.board, health)
       const registeredBoard = applyRegisteredAvailability(healthyBoard, { occupancy:taskOccupancy, tasksByUser:new Map([[userId,list]]) })
       const calibratedBoard = projectCalibratedBoard(registeredBoard, calibration, { mapping: savedMapping?.mapping || {} })
@@ -3891,7 +3914,7 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
   const authenticate = authenticateRequest
   const getBoard = async({buildingId}={})=>{const bid=buildingId||env.BUILDING_ID||'b1';const [entry,mapping,calibration]=await Promise.all([store.get(`machines:${bid}`,null),store.get(`mapping:${bid}`,null),readCalibrationSettings(store,bid)]);return {board:projectCalibratedBoard(entry?.board,calibration,{mapping:mapping?.mapping||{}}),mapping:mapping?.mapping||{},buildings:env.SITE_BUILDINGS}}
   registerMobileRoutes(app,{store,env,authenticate,getBoard,auth:mobileAuth,atomicStore:mobileAtomicStore,pushProviders:mobile.pushProviders||mobilePush.providers,mobilePush})
-  registerPermissionRoutes(app,{store,authenticate,checkSuperAdmin:c=>checkSuperAdmin(c,env)})
+  registerPermissionRoutes(app,{store,readStore:requestReadStore,authenticate,checkSuperAdmin:c=>checkSuperAdmin(c,env)})
   registerFavoriteRoutes(app,{store,env,authenticate,getBoard})
   registerMachineFeedbackRoutes(app,{store,env,authenticate,authorize:c=>checkAdmin(c,env,store)})
   registerMachineTimeCalibrationRoutes(app,{store,env,authorize:c=>checkAdmin(c,env,store)})

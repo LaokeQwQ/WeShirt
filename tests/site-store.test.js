@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createRemoteSiteStore, createSiteStoreHttpHandler } from '../packages/core/site-store.js'
+import { createCloudBasePostgresSiteStore, createRemoteSiteStore, createSiteStoreHttpHandler } from '../packages/core/site-store.js'
 
 const secret = 'site-fixture-runtime-secret-test-only'
 const importSecret = 'site-fixture-import-secret-test-only'
@@ -9,6 +9,24 @@ const envelope = result => ({ protocolVersion: 1, ok: true, result })
 const toResponse = ({ statusCode, headers, body }) => new Response(body, { status: statusCode, headers })
 const event = (body, authorization = 'Bearer ' + secret) => ({ httpMethod: 'POST', headers: { Authorization: authorization }, body: JSON.stringify(body) })
 const unavailable = { code: 'site_store_unavailable' }
+
+test('CloudBase runtime uses the same storage protocol directly through its SDK', async () => {
+  const calls = []
+  const store = createCloudBasePostgresSiteStore({ async rpc(name, args) {
+    calls.push([name, args])
+    if (name === 'weshirt_site_store_get_many') return { data: envelope([{ found: true, value: null }, { found: false }]) }
+    if (name === 'weshirt_site_store_delete') return { error: { message: 'private database diagnostic' } }
+    return { data: envelope(true) }
+  } })
+  assert.deepEqual(await store.getMany([['one', 42], ['two', 7]]), [null, 7])
+  assert.equal(await store.put('one', false), false)
+  await assert.rejects(store.del('two'), unavailable)
+  assert.deepEqual(calls, [
+    ['weshirt_site_store_get_many', { p_keys: ['one', 'two'] }],
+    ['weshirt_site_store_put', { p_key: 'one', p_value: false }],
+    ['weshirt_site_store_delete', { p_key: 'two' }],
+  ])
+})
 
 test('CloudBase bridge preserves real null, absence, and paginated prefix reads', async () => {
   const data = new Map([['p:1', null], ['p:2', 0], ['q:1', 'excluded']])

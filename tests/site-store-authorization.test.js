@@ -8,15 +8,18 @@ import { createApp } from '../server/app.js'
 
 function backend() {
   const values = new Map(), failRead = new Set()
+  const read = key => values.has(key) ? { found: true, value: values.get(key) } : { found: false }
   const connect = () => createRemoteSiteStore({
     url: 'https://storage.example/site-store',
     secret: 'storage-authorization-test-secret-at-least-32',
     fetch: async (_url, options) => {
-      const { op, key, prefix, value } = JSON.parse(options.body)
+      const { op, key, keys, prefix, value } = JSON.parse(options.body)
       let result
-      if (op === 'get') {
-        if (failRead.has(key)) return new Response(null, { status: 503 })
-        result = values.has(key) ? { found: true, value: values.get(key) } : { found: false }
+      if (op === 'get' || op === 'get_many') {
+        const requested = op === 'get' ? [key] : keys
+        if (requested.some(key => failRead.has(key))) return new Response(null, { status: 503 })
+        const rows = requested.map(read)
+        result = op === 'get' ? rows[0] : rows
       } else if (op === 'put') {
         values.set(key, value)
         result = true
@@ -134,4 +137,9 @@ test('an unreadable personal rule produces an error on the real protected API in
   const diagnostic = rows.find(row => row.type === 'error' && row.detail?.eventId === body.error.eventId)
   assert.equal(diagnostic?.detail?.failureCategory, 'site_store_unavailable')
   assert.ok(!JSON.stringify(diagnostic).includes('CloudBase site storage unavailable'))
+  const permissions = await app.request('https://laundry.example/api/user/permissions', { headers: { authorization: 'Bearer ' + token } })
+  assert.equal(permissions.status, 503)
+  const failed = await permissions.json()
+  assert.equal(failed.permissions, undefined)
+  assert.equal(failed.error.eventId, permissions.headers.get('X-Event-ID'))
 })

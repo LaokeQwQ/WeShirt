@@ -114,13 +114,13 @@ export function createMobileAuth({ store, env = {}, atomicStore, identityProvide
     const parts = value.split('.')
     return parts.length === 3 && parts[0] === prefix && /^[A-Za-z0-9_-]{43}$/.test(parts[1]) && /^[A-Za-z0-9_-]{43}$/.test(parts[2]) ? { sessionId: parts[1], secret: parts[2] } : null
   }
-  async function accessContext(token) {
+  async function accessContext(token, readProfile = uid => store.get('user:' + uid, null)) {
     if (!enabled) return null
     const parsed = parseToken(token, 'ma1')
     if (!parsed) return null
     const row = await atomicStore.get('mobile:session:' + parsed.sessionId), session = row?.value
     if (!session || session.revoked || !Number.isFinite(session.accessExpiresAt) || !Number.isFinite(session.refreshExpiresAt) || session.accessExpiresAt <= now() || session.refreshExpiresAt <= now() || !timingSafeEqual(session.accessHash, await mobileDigest(parsed.secret))) return null
-    const user = await store.get('user:' + session.userId, null)
+    const user = await readProfile(session.userId)
     return user?.id === session.userId && !user.disabled && !user.blocked ? { userId: user.id, sessionId: parsed.sessionId, installationId: session.installationId } : null
   }
   async function disableInstallation(session) {

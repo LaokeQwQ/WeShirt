@@ -57,8 +57,9 @@ onErrorCaptured((error) => {
   return false
 })
 onMounted(() => {
+  if (dorm.code !== 'guiyuan') return
   // Device status can arrive while the separate 3D assets are downloading.
-  if (dorm.code === 'guiyuan') void loadBoard({ dorm: dorm.code }).catch(() => {})
+  void loadBoard({ dorm: dorm.code }).catch(() => {})
   retry()
 })
 onUnmounted(() => session.dispose())

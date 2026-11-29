@@ -1,12 +1,11 @@
 <template><van-popup :show="!!current" round :close-on-click-overlay="false" class="announcement-popup"><section v-if="current" class="announcement"><header><span>公告 · {{index+1}} / {{items.length}}</span><h2>{{current.title}}</h2></header><div class="announcement-content"><MarkdownView :value="current.markdown" /></div><footer><van-button block plain @click="close(false)">退出</van-button><van-button block type="primary" :loading="saving" @click="close(true)">不再提醒并退出</van-button></footer><p v-if="error" role="status">{{error}}</p></section></van-popup></template>
 <script setup>
-import { ref, computed, watch } from 'vue'
+import { ref, computed, defineAsyncComponent, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { api } from '../api'
 import { useDormStore } from '../stores/dorm'
 import { useUserStore } from '../stores/user'
-import MarkdownView from './MarkdownView.vue'
-import { showToast } from 'vant'
+const MarkdownView = defineAsyncComponent(() => import('./MarkdownView.vue'))
 const dorm=useDormStore(),user=useUserStore(),route=useRoute()
 const items=ref([]),index=ref(0),saving=ref(false),error=ref('')
 const current=computed(()=>items.value[index.value]||null)

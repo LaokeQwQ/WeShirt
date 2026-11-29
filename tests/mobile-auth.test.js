@@ -227,6 +227,45 @@ test('native login, profile and permissions do not wait on unrelated site runtim
   assert.equal(reads.includes('meta:dingtalk'), false)
 })
 
+test('native profile and tasks reuse the fresh account read and keep revoked accounts out', async () => {
+  const f = await setup(), session = await f.session(), reads = []
+  const store = { ...f.store,
+    async get(key, fallback) { reads.push([key]); return f.store.get(key, fallback) },
+    async getMany(entries) { reads.push(entries.map(([key]) => key)); return Promise.all(entries.map(([key, fallback]) => f.store.get(key, fallback))) },
+  }
+  const now = Date.now(), id = 'fixture-washer', startAt = new Date(now - 60_000).toISOString(), endAt = new Date(now + 600_000).toISOString()
+  await store.put('meta:sync', { lastAttemptAt: now })
+  await store.put('machines:b1', { board: { updatedAt: new Date(now).toISOString(), floors: [{ machines: [{ id, state: 'occupied', finishAt: endAt }] }] } })
+  await store.put('occupancy:b1', { [id]: { userId: 'u_native', taskId: 'own-task' } })
+  await store.put('tasks:u_native', [{ id: 'own-task', machineId: id, startAt, endAt }])
+  await store.put('tasks:other', [{ id: 'private-task', machineId: id, startAt, endAt }])
+  const app = createApp({ store, env, mobile: { atomicStore: f.atomicStore, identityProvider: f.identityProvider } })
+  const get = path => app.request(path, { headers: { authorization: 'Bearer ' + session.accessToken } })
+  const me = await get('/api/auth/me')
+  assert.equal(me.status, 200)
+  assert.equal((await me.json()).user.nick, '固定昵称')
+  assert.deepEqual(reads.splice(0), [['user:u_native']])
+  const permissions = await get('/api/user/permissions')
+  assert.equal(permissions.status, 200)
+  assert.deepEqual(reads.splice(0), [['user:u_native', 'access:user:u_native', 'meta:siteAdmins', 'meta:site']])
+  const tasks = await get('/api/tasks')
+  assert.equal(tasks.status, 200)
+  assert.deepEqual((await tasks.json()).tasks.map(task => task.id), ['own-task'])
+  // Calibration initialization uses the fallback once per partition. All site
+  // records used by the route must otherwise come from one request batch.
+  const operations = reads.splice(0).filter(([key]) => key !== 'machineTimeCalibration:b1')
+  assert.equal(operations.length, 1)
+  for (const key of ['user:u_native', 'access:user:u_native', 'tasks:u_native', 'meta:sync']) assert.ok(operations[0].includes(key))
+  assert.ok(!operations[0].includes('tasks:other'))
+  await store.put('user:u_native', { id: 'u_native', disabled: true })
+  assert.equal((await get('/api/auth/me')).status, 401)
+  assert.equal((await get('/api/tasks')).status, 401)
+  assert.equal((await get('/api/user/permissions')).status, 401)
+  await store.put('user:u_native', { id: 'u_native' })
+  await f.auth.logout({ installationId: install, refreshToken: session.refreshToken })
+  assert.equal((await get('/api/tasks')).status, 401)
+})
+
 test('default native provider exchanges new SDK codes with dedicated credentials and verified identity only', async t => {
   const f = await setup(), originalFetch = globalThis.fetch, calls = []
   t.after(() => { globalThis.fetch = originalFetch })

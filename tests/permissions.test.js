@@ -62,6 +62,19 @@ test('scoped manager reads filter machine/user lists and direct or bulk writes c
  assert.ok(status.data.dormBuildings.every(b=>b.code==='guiyuan'))
 })
 
+test('task building scope applies to both current registrations and archived records', async t => {
+ const {store,call}=await fixture(t)
+ assert.equal((await call('/api/admin/permissions/student',{method:'PATCH',body:{permissions:{tasks:grant(true,true,['guiyuan'])}}})).status,200)
+ const now=Date.now(), day=86400000
+ const row=(id,machineId,age)=>({id,machineId,startAt:new Date(now-age).toISOString(),endAt:new Date(now-age+600000).toISOString()})
+ await store.put('tasks:student',[row('current-gui','g1',0),row('current-liu','l1',0),row('history-gui','g1',4*day),row('history-liu','l1',4*day)])
+ const response=await call('/api/tasks',{user:'student'})
+ assert.equal(response.status,200)
+ assert.deepEqual(response.data.tasks.map(task=>task.id),['current-gui','history-gui'])
+ assert.deepEqual(response.data.activeTasks.map(task=>task.id),['current-gui'])
+ assert.deepEqual(response.data.history.map(task=>task.id),['history-gui'])
+})
+
 test('invalid scope/operation combinations fail atomically and role changes immediately reduce saved grants',async t=>{
  const {store,call}=await fixture(t)
  for(const row of [grant(false,true),grant(true,true,['guiyuan'],['liuyuan']),grant(true,true,['missing']),grant(true,true,['guiyuan'],null)])assert.equal((await call('/api/admin/permissions/student',{method:'PATCH',body:{permissions:{board:row}}})).status,400)

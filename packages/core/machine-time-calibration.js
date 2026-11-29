@@ -9,7 +9,7 @@ const running = machine => ['occupied', 'busy', 'abnormal'].includes(machine?.up
 const idle = machine => (machine?.upstreamState || machine?.state) === 'idle'
 const bounded = value => Math.max(-120, Math.min(120, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 0))
 export const calibrationKey = bid => `machineTimeCalibration:${bid}`
-export const readCalibrationSettings=(store,bid)=>readMachineDocument({store,key:calibrationKey(bid),fallback:{machines:{}}})
+export const readCalibrationSettings=(store,bid,{readOnly=false}={})=>readMachineDocument({store,key:calibrationKey(bid),fallback:{machines:{}},readOnly})
 export const updateCalibrationSettings=(store,bid,mutate)=>updateMachineDocument({store,key:calibrationKey(bid),fallback:{machines:{}}},mutate)
 export function publicCalibration(value = {}) {
   const offsetMinutes = bounded(value.offsetMinutes)
