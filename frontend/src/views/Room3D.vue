@@ -1202,7 +1202,7 @@ function buildRoom() {
 }
 
 // 自然下垂的软管（CatmullRom 曲线 + TubeGeometry）
-function makeHose(points, radius = 0.011, color = 0x7c8b9c) {
+function makeHose(points, radius = 0.011, color = 0x6887a0) {
   const v3 = points.map((p) => new THREE.Vector3(p[0], p[1], p[2]))
   const curve = new THREE.CatmullRomCurve3(v3, false, 'catmullrom', 0.4)
   const geo = new THREE.TubeGeometry(curve, 40, radius, 8, false)
@@ -1296,22 +1296,22 @@ function makeSocket(back, w, y, z) {
   dot.position.set(hx, y + 0.042, z)
   g.add(dot)
 
-  // 防溅翻盖：上沿铰链，几乎完全掀起，不挡五孔
+  // 防溅翻盖：上沿铰链，透明盖罩住五孔，底沿略向外倾
   const lidPivot = new THREE.Group()
   lidPivot.position.set(back * (w - 0.046), y + 0.054, z)
   const lid = new THREE.Mesh(
-    new THREE.BoxGeometry(0.008, 0.096, 0.096),
+    new THREE.BoxGeometry(0.014, 0.108, 0.115),
     new THREE.MeshStandardMaterial({
-      color: 0xeef3f8,
+      color: 0x97b9cb,
       transparent: true,
       opacity: 0.55,
       roughness: 0.18,
       depthWrite: false
     })
   )
-  lid.position.y = -0.048
+  lid.position.y = -0.054
   lidPivot.add(lid)
-  lidPivot.rotation.z = -1.45 * back
+  lidPivot.rotation.z = -0.14 * back
   g.add(lidPivot)
   return g
 }
@@ -1404,23 +1404,24 @@ function buildBackUtility(group, facing, bodyH, isDryer) {
   util.add(tray)
 
   // ③ 墙面水龙头：法兰贴墙，鹅颈探进房间，不埋进墙里
-  const tap = makeFaucet({ axis: 'x', sign: back > 0 ? 1 : -1 })
-  tap.position.set(back * (w - 0.012), 1.34, -0.2)
+  const tap = makeFaucet({ axis: 'x', sign: facing })
+  tap.scale.setScalar(1.5)
+  tap.position.set(back * (w - 0.012), 1.48, -0.31)
   util.add(tap)
 
   // ④ 水管一：水龙头 → 贴墙垂直下落到机器背后 → 干净地拐进进水口
   util.add(
     makeHose(
       [
-        [back * (w - 0.04), 1.3, -0.2],
-        [back * (w - 0.06), 0.98, -0.2],
-        [back * (w - 0.06), 0.68, -0.19],
+        [back * (w - 0.117), 1.375, -0.31],
+        [back * (w - 0.14), 1.16, -0.33],
+        [back * (w - 0.16), 0.9, -0.34],
         [back * 0.5, 0.62, -0.17],
         [back * 0.36, 0.78, -0.15],
         [back * 0.35, 0.9, -0.14]
       ],
       0.012,
-      0x7c8b9c
+      0x6887a0
     )
   )
 
@@ -1428,9 +1429,9 @@ function buildBackUtility(group, facing, bodyH, isDryer) {
   util.add(
     makeHose(
       [
-        [back * (w - 0.12), 1.42, 0.02],
-        [back * (w - 0.13), 1.14, 0.02],
-        [back * (w - 0.16), 1.0, 0.02],
+        [back * (w - 0.13), 1.45, 0.18],
+        [back * (w - 0.15), 1.28, 0.22],
+        [back * (w - 0.17), 1.05, 0.22],
         [back * 0.42, bodyH + 0.02, 0.02],
         [back * 0.34, bodyH + 0.03, 0.02]
       ],
@@ -1842,7 +1843,7 @@ function buildWaterBoiler() {
         [-2.02, 1.55, 3.5]
       ],
       0.014,
-      0x7c8b9c
+      0x6887a0
     )
   )
 
@@ -2079,7 +2080,8 @@ function buildCorridorProps() {
   // ④ 开水机与 D2 之间的空水龙头。左墙是 x=-2.05 的平面，龙头必须探进房间，否则会埋进墙里看不见
   // 彩蛋：点击水龙头可开关水
   const spareTap = makeFaucet({ axis: 'x', sign: 1, clickable: true })
-  spareTap.position.set(-1.98, 1.15, 3.15)
+  spareTap.scale.setScalar(1.7)
+  spareTap.position.set(-2.045, 1.15, 3.15)
   scene.add(spareTap)
 
   // 水从出水嘴正下方落下。嘴口局部坐标 (0.07, -0.123)，龙头原点 (-1.98, 1.15, 3.15)
@@ -2091,8 +2093,8 @@ function buildCorridorProps() {
     metalness: 0.15,
     depthWrite: false
   })
-  const spoutX = -1.91
-  const spoutY = 1.027
+  const spoutX = spareTap.position.x + 0.07 * spareTap.scale.x
+  const spoutY = spareTap.position.y - 0.072 * spareTap.scale.y
   const streamLen = spoutY - 0.02
   const stream = new THREE.Mesh(new THREE.CylinderGeometry(0.004, 0.007, streamLen, 8), streamMat)
   stream.position.set(spoutX, spoutY - streamLen / 2, 3.15)
