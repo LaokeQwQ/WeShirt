@@ -57,12 +57,14 @@ import InspectionShortcut from './components/InspectionShortcut.vue'
 import { useUserStore } from './stores/user'
 import { useDormStore } from './stores/dorm'
 import { assistantData } from './assistantData'
+import { communityAccessKey, communityViewCache } from './communityViewCache'
 
 const route = useRoute()
 const router = useRouter()
 const userStore = useUserStore()
 const dorm = useDormStore()
 const privateSession = computed(() => `${userStore.user?.id || ''}:${userStore.token || ''}`)
+watch(() => communityAccessKey(userStore), (owner) => communityViewCache.setSession(owner), { immediate: true, flush: 'sync' })
 let assistantWarmup
 watch(() => userStore.ready ? privateSession.value : '', () => {
   clearTimeout(assistantWarmup)

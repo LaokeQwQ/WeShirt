@@ -23,8 +23,11 @@
 import { computed, onMounted, onUnmounted, onErrorCaptured, ref, shallowRef } from 'vue'
 import { createRoomLoadSession, isEmbeddedRoomBrowser } from '../room/compatibility'
 import { reportClientError } from '../telemetry'
+import { useDormStore } from '../stores/dorm'
+import { loadBoard } from '../boardQuery'
 
 const room = shallowRef(null), failure = ref(''), eventId = ref(''), attempt = ref(0)
+const dorm = useDormStore()
 const embedded = isEmbeddedRoomBrowser()
 const message = computed(() => {
   if (!failure.value) return '加载期间也可以先用 2D 看板查看机器、登记和排队。'
@@ -53,7 +56,11 @@ onErrorCaptured((error) => {
   session.fail('render_failed')
   return false
 })
-onMounted(retry)
+onMounted(() => {
+  // Device status can arrive while the separate 3D assets are downloading.
+  if (dorm.code === 'guiyuan') void loadBoard({ dorm: dorm.code }).catch(() => {})
+  retry()
+})
 onUnmounted(() => session.dispose())
 </script>
 

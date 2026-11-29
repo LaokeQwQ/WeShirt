@@ -15,6 +15,10 @@ test('CloudBase bridge preserves real null, absence, and paginated prefix reads'
   const rdb = { async rpc(name, args) {
     const key = args.p_key
     if (name === 'weshirt_site_store_get') return { data: envelope(data.has(key) ? { found: true, value: data.get(key) } : { found: false }) }
+    if (name === 'weshirt_site_store_get_many') return { data: envelope(args.p_keys.map(key => {
+      if (key === 'q:1') return { found: true, chunked: true }
+      return data.has(key) ? { found: true, value: data.get(key) } : { found: false }
+    })) }
     if (name === 'weshirt_site_store_put') { data.set(key, args.p_value); return { data: envelope(true) } }
     if (name === 'weshirt_site_store_delete') return { data: envelope(data.delete(key)) }
     assert.equal(name, 'weshirt_site_store_list_keys')
@@ -32,6 +36,7 @@ test('CloudBase bridge preserves real null, absence, and paginated prefix reads'
   assert.equal(await store.get('absent', 42), 42)
   assert.equal(await store.get('p:1', 42), null)
   assert.equal(await store.put('p:3', false), false)
+  assert.deepEqual(await store.getMany([['p:1', 9], ['none', 7], ['q:1'], ['p:3']]), [null, 7, 'excluded', false])
   assert.deepEqual(await store.list('p:'), [{ key: 'p:1', value: null }, { key: 'p:2', value: 0 }, { key: 'p:3', value: false }])
   assert.equal(await store.del('p:1'), true)
   assert.equal(await store.del('p:1'), false)

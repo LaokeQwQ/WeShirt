@@ -6,8 +6,10 @@ import { PGlite } from '@electric-sql/pglite'
 
 const migration = new URL('../cloudbase/migrations/20261128134500_site_store.sql', import.meta.url)
 const chunks = new URL('../cloudbase/migrations/20261128160000_site_store_chunks.sql', import.meta.url)
+const batch = new URL('../cloudbase/migrations/20261129010000_site_store_get_many.sql', import.meta.url)
 const functions = {
   get: { signatures: 'text', args: ['$1::text'] },
+  get_many: { signatures: 'text[]', args: ['$1::text[]'] },
   put: { signatures: 'text, jsonb', args: ['$1::text', '$2::jsonb'] },
   delete: { signatures: 'text', args: ['$1::text'] },
   list: { signatures: 'text, text, integer', args: ['$1::text', '$2::text', '$3::integer'] },
@@ -52,6 +54,7 @@ before(async () => {
   await db.exec('CREATE ROLE anon NOLOGIN; CREATE ROLE authenticated NOLOGIN; CREATE ROLE service_role NOLOGIN;')
   await db.exec(await readFile(migration, 'utf8'))
   await db.exec(await readFile(chunks, 'utf8'))
+  await db.exec(await readFile(batch, 'utf8'))
 })
 after(async () => { await db?.close() })
 
@@ -102,6 +105,21 @@ test('a large value returns on its own page without dropping subsequent rows', a
     rows: [{ key: 'large:bb', value: true }],
     next: null,
   })
+})
+
+test('batch reads preserve positions, absent and null, with bounded large-value markers', async () => {
+  await put('batch:null', null)
+  await put('batch:big', '中'.repeat(30_000))
+  await put('batch:medium', 'a'.repeat(45_000))
+  await put('batch:small', false)
+  assert.deepEqual(await executeRpc('get_many', [['batch:null', 'batch:absent', 'batch:big', 'batch:small']]), [
+    { found: true, value: null }, { found: false }, { found: true, chunked: true }, { found: true, value: false },
+  ])
+  const full = await executeRpc('get_many', [['batch:medium', 'batch:medium', 'batch:absent']])
+  assert.equal(full[0].value.length, 45_000)
+  assert.deepEqual(full.slice(1), [{ found: true, chunked: true }, { found: false }])
+  await assert.rejects(executeRpc('get_many', [[]]), /site_store_invalid_keys/)
+  await assert.rejects(executeRpc('get_many', [['batch:null']], { role: 'authenticated' }), /permission denied/)
 })
 
 test('import is atomic, repeatable and never overwrites existing values or expiry', async () => {
@@ -156,6 +174,7 @@ test('RPC grants, JWT check, schema ACL and forced RLS protect site state', asyn
   await put(key, { hidden: true })
   const fixture = {
     get: [key],
+    get_many: [[key]],
     put: [key, JSON.stringify(false)],
     delete: [key],
     list: ['roles:', null, 100],

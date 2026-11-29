@@ -14,7 +14,7 @@
       <div v-if="loading" class="stage-mask"><span class="spin"></span>加载中…</div>
       <div v-else-if="error" class="stage-mask">
         <p class="err-text">{{ error }}</p>
-        <van-button size="small" type="primary" @click="bootstrap">重试</van-button>
+        <van-button size="small" type="primary" @click="bootstrap(true)">重试</van-button>
         <van-button size="small" plain @click="fallbackToList">使用2D看板</van-button>
       </div>
 
@@ -2968,7 +2968,11 @@ async function performSyncData(force) {
     }).catch(() => {}).finally(() => { supplementPending = null })
   }
   const data = await loadBoard({ force, dorm: 'guiyuan' })
-  if (disposed) return
+  if (disposed || dorm.code !== 'guiyuan') return
+  applyMachineBoard(data)
+}
+
+function applyMachineBoard(data) {
   const slotMap = data.mapping || {}
   dataError.value = data.freshness?.syncFailed ? '最近一次同步未成功，当前显示上次有效状态' : ''
   const serverNow = Date.parse(data.freshness?.serverNow || '')
@@ -3153,7 +3157,7 @@ async function toggleQueue() {
   }
 }
 
-async function bootstrap() {
+async function bootstrap(force = false) {
   if (dorm.code !== 'guiyuan' || disposed) return
   loading.value = true
   error.value = ''
@@ -3168,7 +3172,11 @@ async function bootstrap() {
       }
     }
     if (contextFailed) return
-    await syncData(true)
+    const cached = loadBoard.peek('guiyuan')
+    if (cached) {
+      applyMachineBoard(cached)
+      void syncData(force).catch(() => {})
+    } else await syncData(force)
     if (disposed) return
     loading.value = false
     if (!readyAt) readyAt = performance.now()

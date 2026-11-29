@@ -58,9 +58,9 @@ export function resourceFor(path,method='GET'){
   return null
 }
 
-export function registerPermissionMiddleware(app,{store,env={},authenticate,checkSuperAdmin}){
+export function registerPermissionMiddleware(app,{store,env={},readStore,authenticate,checkSuperAdmin}){
   app.use('/api/*',async(c,next)=>{
-    const source=readMethod(c.req.method)&&c.req.path.startsWith('/api/messages')?communitySnapshot(c,store).store:store
+    const source=readStore?.(c)||(readMethod(c.req.method)&&c.req.path.startsWith('/api/messages')?communitySnapshot(c,store).store:store)
     let resource=resourceFor(c.req.path,c.req.method)
     if(!resource||c.req.method==='OPTIONS')return next()
     if(await checkSuperAdmin?.(c))return next()
@@ -74,7 +74,7 @@ export function registerPermissionMiddleware(app,{store,env={},authenticate,chec
       const message=messages.find(row=>row.id===messageId)
       if(message&&message.userId!==user.id)resource='adminMessages'
     }
-    const site=c.get('communitySiteSnapshot')||await getSiteConfig(source),access=temporary||await getUserPermissions(source,user,site.buildings)
+    const site=await (c.get('preparedReadSite')||getSiteConfig(source)),access=temporary||await getUserPermissions(source,user,site.buildings)
     c.set('userAccess',access)
     const readNotice=c.req.method==='POST'&&(c.req.path==='/api/messages/read'||/^\/api\/messages\/notices\/(?:[^/]+\/)?read$/.test(c.req.path))
     const row=access.permissions[resource],mode=readMethod(c.req.method)||c.req.path==='/api/mcp'||readNotice?'view':'operate'
@@ -82,13 +82,19 @@ export function registerPermissionMiddleware(app,{store,env={},authenticate,chec
     const scope=row[mode+'Buildings']
     if(scope===null)return next()
     if(resource==='adminTelemetry'&&!c.req.query('dorm'))return apiErr('scope_required','请选择授权范围内的具体楼栋查看统计',403)
-    const bid=env.BUILDING_ID||'b1'
-    const [cached,mapping]=await Promise.all([source.get('machines:'+bid,null),source.get('mapping:'+bid,{})])
-    const machines=(cached?.board?.floors||[]).flatMap(f=>f.machines||[])
-    const dormOf=machineId=>{const m=machines.find(m=>String(m.id)===String(machineId));return m?resolveMachineDorm(m,mapping?.mapping||{},site.buildings):null}
     const allowed=code=>typeof code==='string'&&scope.includes(code)
     const explicit=[c.req.query('dorm'),c.req.query('channel')].filter(Boolean)
     if(explicit.some(code=>!allowed(code)))return apiErr('forbidden','该楼栋不在授权范围内',403)
+    // Channel handlers apply the same view scope before counting, paginating,
+    // or enriching messages. Only a machine-specific target needs board data.
+    if(mode==='view'&&!c.req.query('machineId')&&['/api/messages','/api/messages/channels'].includes(c.req.path))return next()
+    const bid=env.BUILDING_ID||'b1'
+    const prepared=c.get('preparedBoard')
+    const [cached,mapping]=prepared?.building===bid
+      ? await prepared.snapshot.then(([board,,,mapping])=>[board,mapping])
+      : await Promise.all([source.get('machines:'+bid,null),source.get('mapping:'+bid,{})])
+    const machines=(cached?.board?.floors||[]).flatMap(f=>f.machines||[])
+    const dormOf=machineId=>{const m=machines.find(m=>String(m.id)===String(machineId));return m?resolveMachineDorm(m,mapping?.mapping||{},site.buildings):null}
     if(c.req.query('machineId')&&!allowed(dormOf(c.req.query('machineId'))))return apiErr('forbidden','该机器不在授权范围内',403)
     const isWrite=mode==='operate'
     // These handlers recheck the current principal and every selected target;

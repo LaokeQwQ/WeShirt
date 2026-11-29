@@ -56,8 +56,11 @@ export function registerCommunityRoutes(app, { store, env = {}, authenticate, ch
     const found = uid ? await source.get('user:' + uid, null) : null
     const user = found?.disabled || found?.blocked ? null : found
     const temporary=c.get('temporaryAdminAccess')
-    const identity = temporary?.identity || (await checkSuperAdmin?.(c) ? { role: 'super', label: '总管', buildings: [] } : await getUserIdentity(source, user?.id))
-    const site = !freshRules && c.get('communitySiteSnapshot') || await getSiteConfig(source)
+    const [site, superAdmin] = await Promise.all([
+      !freshRules && c.get('preparedReadSite') || getSiteConfig(source),
+      temporary ? false : checkSuperAdmin?.(c),
+    ])
+    const identity = temporary?.identity || (superAdmin ? { role: 'super', label: '总管', buildings: [] } : await getUserIdentity(source, user?.id))
     const rules = temporary?.permissions || (!freshRules && c.get('userAccess')?.permissions) || (user ? (await getUserPermissions(source, user, site.buildings)).permissions : undefined)
     const moderationRules = rules?.adminMessages
     const canManage = canModerate(identity) && (!moderationRules || moderationRules.operate && (moderationRules.operateBuildings === null || moderationRules.operateBuildings?.length > 0))
@@ -68,7 +71,7 @@ export function registerCommunityRoutes(app, { store, env = {}, authenticate, ch
   async function context(c, { includeMachines = true } = {}) {
     const source=c?communitySnapshot(c,store).store:store
     const [site, cached, mapping] = await Promise.all([
-      c?.get('communitySiteSnapshot') || getSiteConfig(source),
+      c?.get('preparedReadSite') || getSiteConfig(source),
       includeMachines ? source.get(`machines:${bid}`, null) : null,
       includeMachines ? source.get(`mapping:${bid}`, null) : null,
     ])
@@ -118,18 +121,18 @@ export function registerCommunityRoutes(app, { store, env = {}, authenticate, ch
     await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, async () => { for (;;) { const index = next++; if (index >= items.length) return; result[index] = await visit(items[index]) } }))
     return result
   }
-  async function mentionReference(uid, channel) {
+  async function mentionReference(uid, channel, source = store) {
     const key = `community:mention-ref:${channel}:${uid}`
     return withOperationLock(store, key, async () => {
-      let ref = await store.get(key, null)
+      let ref = await source.get(key, null)
       if (!ref) { ref = 'mention_' + crypto.randomUUID(); await store.put('community:mention-target:' + ref, { uid, channel }); await store.put(key, ref) }
       return ref
     })
   }
   function cachedMentionReference(c,uid,channel) {
     if(!c)return mentionReference(uid,channel)
-    const cache=communitySnapshot(c,store).references,key=channel+'|'+uid
-    if(!cache.has(key))cache.set(key,mentionReference(uid,channel))
+    const snapshot=communitySnapshot(c,store),cache=snapshot.references,key=channel+'|'+uid
+    if(!cache.has(key))cache.set(key,mentionReference(uid,channel,snapshot.store))
     return cache.get(key)
   }
   async function recipients(input, requester, channel) {
@@ -165,15 +168,15 @@ export function registerCommunityRoutes(app, { store, env = {}, authenticate, ch
     // 预检不占额度；只有目标/正文/回复/附件/配额验证通过后才原子保留。
     return reserve ? withOperationLock(store, 'community:all-rate', check) : check()
   }
-  async function muteFor(uid) {
+  async function muteFor(uid, source = store) {
     if (!uid) return null
-    const records = await store.get(MUTES_KEY, {})
+    const records = await source.get(MUTES_KEY, {})
     const entry = records && typeof records === 'object' && !Array.isArray(records) ? records[uid] : null
     if (!entry || entry.until !== null && (!Number.isFinite(Date.parse(entry.until)) || Date.parse(entry.until) <= now())) return null
     return entry
   }
   const publicMute = (entry) => entry ? { active: true, until: entry.until, reason: entry.reason || '' } : null
-  async function metadata(requester) { return { permissions: { canModerate: requester.moderator }, mute: publicMute(await muteFor(requester.user?.id)) } }
+  async function metadata(requester, source) { return { permissions: { canModerate: requester.moderator }, mute: publicMute(await muteFor(requester.user?.id, source)) } }
   function canMuteTarget(requester, identity, targetId) {
     return requester.moderator && targetId !== requester.user?.id && identity.role !== 'super' && (requester.identity.role === 'super' || identity.role !== 'admin')
   }
@@ -185,7 +188,14 @@ export function registerCommunityRoutes(app, { store, env = {}, authenticate, ch
     }
     const parents = messages.map(parentFor).filter(Boolean)
     const ids = [...new Set([...messages, ...parents].map((message) => message.userId).filter(Boolean))]
-    const authors = new Map(await limitedMap(ids,async uid=>[uid,{user:await source.get('user:'+uid,null),identity:await getUserIdentity(source,uid)}]))
+    const [authorRows, references] = await Promise.all([
+      Promise.all(ids.map(async uid => {
+        const [user, identity] = await Promise.all([source.get('user:' + uid, null), getUserIdentity(source, uid)])
+        return [uid, { user, identity }]
+      })),
+      Promise.all(messages.map(message => requester.user?.id && message.userId ? cachedMentionReference(c, message.userId, messageChannel(message, ctx)) : null)),
+    ])
+    const authors = new Map(authorRows)
     function authorFields(message) {
       const current = authors.get(message.userId)
       const user = current?.user
@@ -193,7 +203,7 @@ export function registerCommunityRoutes(app, { store, env = {}, authenticate, ch
       const building = ctx.buildings.find((entry) => entry.code === user?.dormBuilding)
       return { nick: maskNick(user?.nick || message.nick), avatar: normalizeAvatar(user?.avatar || message.avatar), avatarUrl: normalizeAvatarUrl(user?.avatarUrl), authorBuilding: building?.code || null, authorBuildingName: building?.name || '', identity: { role: identity.role, label: identity.label }, identityInternal: identity }
     }
-    return Promise.all(messages.map(async (message) => {
+    return messages.map((message, index) => {
       const fields = authorFields(message)
       const { identityInternal, ...publicAuthor } = fields
       const channel = messageChannel(message, ctx)
@@ -202,44 +212,56 @@ export function registerCommunityRoutes(app, { store, env = {}, authenticate, ch
       const parentAuthor = parent && authorFields(parent)
       return { id: message.id, ...publicAuthor, text: message.text, at: message.at, channel, dormBuilding: channel === 'public' ? null : channel,
         type: message.type === 'announcement' ? 'announcement' : 'message', media: message.media ? publicMedia(message.media) : null,
-        mentionRef: requester.user?.id && message.userId ? await cachedMentionReference(c,message.userId,channel) : null,
+        mentionRef: references[index],
         mentionAll: message.mentionAll === true, mentionedMe: Boolean(requester.user?.id && array(message.mentionUserIds).includes(requester.user.id)),
         machineId: message.machineId || null, machineName: ctx.byId.get(String(message.machineId))?.name || message.machineName || null,
         mine, pinned: message.pinned === true, pinnedAt: message.pinnedAt || null,
         permissions: { canDelete: mine ? permittedAt(requester.rules?.messages, channel) : requester.moderator && permittedAt(requester.rules?.adminMessages, channel), canPin: channelManager(requester, channel), canMute: Boolean(message.userId) && canMuteTarget(requester, identityInternal, message.userId) && permittedAt(requester.rules?.adminMessages, publicAuthor.authorBuilding) },
         ...(requester.moderator && permittedAt(requester.rules?.adminMessages, channel, 'view') ? { authorId: message.userId || null } : {}), replyTo: message.replyTo || null,
         reply: parent ? { id: parent.id, nick: parentAuthor.nick, text: String(parent.text || '').slice(0, 80), identity: parentAuthor.identity, authorBuilding: parentAuthor.authorBuilding, authorBuildingName: parentAuthor.authorBuildingName } : null }
-    }))
+    })
   }
 
   registerCommunityReportRoutes(app, { store, bid, actor, context, messageChannel, requireChannel, now })
 
   app.get('/api/messages/channels', wrap(async (c) => {
-    const [requester, ctx] = await Promise.all([actor(c), context(c, { includeMachines: false })]),source=communitySnapshot(c,store).store
+    const source = communitySnapshot(c, store).store
+    const requesterRead = actor(c)
+    const personal = requesterRead.then(requester => Promise.all([
+      requester.user ? readCommunityReadState(store, bid, requester.user.id) : new Set(),
+      metadata(requester, source),
+    ]))
+    personal.catch(() => {})
+    const [requester, ctx, all] = await Promise.all([requesterRead, context(c, { includeMachines: false }), source.get(`messages:${bid}`, [])])
     const current = ctx.buildings.find((building) => building.code === requester.user?.dormBuilding)
     const rows = [{ code: 'public', name: '公共频道' }, ...(current ? [current] : []), ...ctx.buildings.filter((building) => building.code !== current?.code)]
     const visible=rows.filter(channel=>allowed(requester,channel.code)),codes=new Set(visible.map(row=>row.code))
-    const [all,seen]=await Promise.all([source.get(`messages:${bid}`,[]),requester.user?.id?readCommunityReadState(store,bid,requester.user.id):new Set()])
     const summaries=new Map(),unread=new Map()
     // Read the collection once. Neither pins nor timestamp collisions change
     // chronological insertion order, and unauthorized channels are never enriched.
     const readable=array(all).filter(message=>!message.deleted&&!machineScope(message)&&codes.has(messageChannel(message,ctx)))
-    const digests=requester.user?.id?await limitedMap(readable,message=>communityMessageDigest(messageChannel(message,ctx),message.id),32):[]
-    for(const [index,message] of readable.entries()){
-      const channel=messageChannel(message,ctx)
-      summaries.set(channel,message)
-      if(requester.user?.id&&message.userId!==requester.user.id&&!seen.has(digests[index]))unread.set(channel,(unread.get(channel)||0)+1)
+    for (const message of readable) summaries.set(messageChannel(message, ctx), message)
+    const authorIds = [...new Set([...summaries.values()].map(row => row.userId).filter(Boolean))]
+    const incoming = requester.user ? readable.filter(message => message.userId !== requester.user.id) : []
+    const [profiles, avatars, digests, [seen, details]] = await Promise.all([
+      Promise.all(authorIds.map(async uid => [uid, await source.get('user:' + uid, null)])).then(rows => new Map(rows)),
+      Promise.all(visible.map(({ code }) => source.get('community:avatar:' + code, null))),
+      limitedMap(incoming, message => communityMessageDigest(messageChannel(message, ctx), message.id), 32),
+      personal,
+    ])
+    for (const [index, message] of incoming.entries()) {
+      const channel = messageChannel(message, ctx)
+      if (!seen.has(digests[index])) unread.set(channel, (unread.get(channel) || 0) + 1)
     }
-    const profiles=new Map(await limitedMap([...new Set([...summaries.values()].map(row=>row.userId).filter(Boolean))],async uid=>[uid,await source.get('user:'+uid,null)]))
-    const channels = await limitedMap(visible,async ({ code, name }) => {
+    const channels = visible.map(({ code, name }, index) => {
       const message=summaries.get(code),media=message?.media?.kind
       const summary=message?{messageId:message.id,nick:maskNick(profiles.get(message.userId)?.nick||message.nick)+'同学',
         text:media==='image'?'[图片]':media==='video'?'[视频]':Array.from(text(String(message.text||''))).slice(0,80).join(''),
         kind:media==='image'?'image':media==='video'?'video':message.type==='announcement'?'announcement':'text',at:message.at||null}:null
-      return {code,name,summary,unreadCount:unread.get(code)||0,avatarData:await source.get('community:avatar:'+code,null),
+      return {code,name,summary,unreadCount:unread.get(code)||0,avatarData:avatars[index],
         permissions:{canAnnounce:channelManager(requester,code),canMentionAll:channelManager(requester,code),canManageAvatar:channelManager(requester,code)}}
     })
-    return { channels, currentBuilding: current?.code || null, ...await metadata(requester) }
+    return { channels, currentBuilding: current?.code || null, ...details }
   }))
   app.post('/api/messages/read',wrap(async c=>{
     const input=await body(c)
@@ -270,7 +292,13 @@ export function registerCommunityRoutes(app, { store, env = {}, authenticate, ch
   }))
   app.get('/api/messages', wrap(async (c) => {
     const machineId = c.req.query('machineId') || ''
-    const [requester, ctx] = await Promise.all([actor(c), context(c, { includeMachines: Boolean(machineId) })])
+    const source = communitySnapshot(c, store).store
+    const requesterRead = actor(c)
+    const details = requesterRead.then(requester => metadata(requester, source))
+    details.catch(() => {})
+    const [requester, ctx, storedMessages] = await Promise.all([
+      requesterRead, context(c, { includeMachines: Boolean(machineId) }), source.get(`messages:${bid}`, []),
+    ])
     let channel = selectChannel(c.req.query('channel'), c.req.query('dorm'), ctx)
     if (channel) requireChannel(requester, channel, ctx)
     if (machineId && channel === 'public') fail('bad_param', '公共频道不关联机器')
@@ -281,19 +309,20 @@ export function registerCommunityRoutes(app, { store, env = {}, authenticate, ch
     const count = Number(c.req.query('limit') || 20), pageValue = Number(c.req.query('page') || 1)
     const limit = Number.isFinite(count) ? Math.min(50, Math.max(1, Math.floor(count))) : 20
     const page = Number.isFinite(pageValue) ? Math.min(100, Math.max(1, Math.floor(pageValue))) : 1
-    const all = array(await communitySnapshot(c,store).store.get(`messages:${bid}`, []))
+    const all = array(storedMessages)
     const filtered = all.filter((message) => !message.deleted && machineScope(message) === machineId && ctx.codes.has(messageChannel(message, ctx)) && allowed(requester, messageChannel(message, ctx)) && (!channel || messageChannel(message, ctx) === channel))
       .map((message, order) => ({ message, order })).sort((a, b) => Number(b.message.pinned === true) - Number(a.message.pinned === true) || b.order - a.order).map(({ message }) => message)
-    return { messages: await enrich(filtered.slice((page - 1) * limit, page * limit), all, ctx, requester,c), pagination: { page, limit, total: filtered.length, hasMore: page * limit < filtered.length }, channel, ...await metadata(requester) }
+    const [messages, meta] = await Promise.all([enrich(filtered.slice((page - 1) * limit, page * limit), all, ctx, requester, c), details])
+    return { messages, pagination: { page, limit, total: filtered.length, hasMore: page * limit < filtered.length }, channel, ...meta }
   }))
   app.get('/api/messages/participants', wrap(async (c) => {
-    const [requester, ctx] = await Promise.all([actor(c, true), context(c)]), channel = c.req.query('channel'),source=communitySnapshot(c,store).store
-    requireChannel(requester, channel, ctx)
     const scope = c.req.query('machineId') || ''
+    const [requester, ctx] = await Promise.all([actor(c, true), context(c, { includeMachines:Boolean(scope) })]), channel = c.req.query('channel'),source=communitySnapshot(c,store).store
+    requireChannel(requester, channel, ctx)
     if (scope && (!validId(scope) || channel === 'public' || ctx.byId.get(scope)?.dormBuilding !== channel)) fail('bad_param', '机器不在所选频道')
     const rows = array(await source.get(`messages:${bid}`, [])).filter((entry) => !entry.deleted && machineScope(entry) === scope && messageChannel(entry, ctx) === channel)
     const ids = [...new Set(rows.slice().reverse().map((entry) => entry.userId))].slice(0, 30)
-    const site=c.get('communitySiteSnapshot')||await getSiteConfig(source),snapshot={site,store:source}
+    const site=await(c.get('preparedReadSite')||getSiteConfig(source)),snapshot={site,store:source}
     const participants = (await limitedMap(ids,async uid=>{
       const user=await source.get('user:'+uid,null)
       if(!user||user.disabled||user.blocked)return null
@@ -374,7 +403,7 @@ export function registerCommunityRoutes(app, { store, env = {}, authenticate, ch
     return { claim, connection }
   }
   app.get('/api/messages/realtime', wrap(async (c) => {
-    const [requester, ctx] = await Promise.all([actor(c, true), context(c)]), channel = c.req.query('channel')
+    const [requester, ctx] = await Promise.all([actor(c, true), context(c, { includeMachines: false })]), channel = c.req.query('channel')
     requireChannel(requester, channel, ctx)
     let url
     try { url = new URL(env.COMMUNITY_WS_GATEWAY_URL); if (url.protocol !== 'wss:' || url.username || url.password || url.search || url.hash || wsSecret().length < 32) throw new Error() } catch { return { enabled: false, fallbackIntervalMs: 45000 } }

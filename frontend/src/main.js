@@ -3,8 +3,7 @@ import './browserCompatibility'
 // 应用入口：挂载 Vue + Pinia + Router + Vant
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
-import Vant from 'vant'
-import 'vant/lib/index.css'
+import Vant from './vant'
 import './styles.css'
 import App from './App.vue'
 import router from './router'
@@ -81,7 +80,7 @@ async function boot() {
     bootstrapped=true
   }
   app.use(router)
-  app.use(Vant) // 全量注册 Vant 4 组件
+  app.use(Vant)
   initTelemetry({ router, getDorm: () => useDormStore().code, app })
   app.mount('#app')
   if ('serviceWorker' in navigator && window.isSecureContext) {

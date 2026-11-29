@@ -8,7 +8,7 @@
     <section v-if="!channelCode" class="channel-directory" aria-label="留言频道">
       <h1>选择留言频道</h1>
       <p class="directory-hint">公共频道面向全校，楼栋频道方便邻里交流。</p>
-      <p v-if="channelsLoading || (!channelsLoaded && !channelsError)" class="directory-status" role="status">{{ channelsLoaded ? '正在更新频道…' : '正在读取频道与最新消息…' }}</p>
+      <p v-if="!channelsLoaded && (channelsLoading || !channelsError)" class="directory-status" role="status">正在读取频道与最新消息…</p>
       <p v-else-if="channelsLoaded && !channelRows.length && !channelsError" class="directory-status">暂无可查看的频道</p>
       <button v-for="channel in orderedChannels" :key="channel.code" type="button" class="channel-card card" :data-channel="channel.code" @click="openChannel(channel.code)">
         <ChannelAvatar :code="channel.code" :src="channel.avatarData" />
@@ -99,6 +99,7 @@ import { prepareCommunityFile, uploadCommunityMedia } from '../communityMedia'
 import { createChannelTransport } from '../channelTransport'
 import { createMessageHold } from '../messageHold'
 import { createChannelReadTracker, visibleChannelMessageIds } from '../channelReadTracker'
+import { communityAccessKey, communityViewCache } from '../communityViewCache'
 
 const route = useRoute()
 const router = useRouter()
@@ -167,8 +168,9 @@ const muteTarget = ref(null)
 const muteReason = ref('')
 const muteActions = [{ name: '1 小时', minutes: 60 }, { name: '1 天', minutes: 1440 }, { name: '7 天', minutes: 10080 }, { name: '永久禁言', minutes: null, color: '#ef4444' }]
 const drafts = new Map()
-const ownerKey = computed(() => JSON.stringify([user.user?.id || '', user.token || '']))
+const ownerKey = computed(() => communityAccessKey(user))
 const scope = computed(() => JSON.stringify([ownerKey.value, channelCode.value, machineId.value]))
+const snapshotKey = computed(() => JSON.stringify([channelCode.value, machineId.value]))
 let generation = 0
 let machineGeneration = 0
 let channelGeneration = 0
@@ -177,6 +179,8 @@ let activeScope = ''
 let disposed = false
 let readRepairScope = ''
 let channelsPending = null
+let messagesPending = null
+let directoryVerified = false
 const reader = createChannelReadTracker({
   context:()=>({key:scope.value,owner:user.isLoggedIn?ownerKey.value:'',channel:channelCode.value,machineId:machineId.value}),
   visible:()=>document.visibilityState==='visible' && (!document.hasFocus || document.hasFocus()) && !showMute.value && !showReport.value && !showMentions.value && !showAdd.value && !showMessageActions.value && !mediaPreviews.value.size && !draftVideoFullscreen.value && !document.fullscreenElement && !document.webkitFullscreenElement,
@@ -270,6 +274,14 @@ function selectMention(item) { if (!item?.ref) return; if (selectedMentions.valu
 function removeMention(item) { selectedMentions.value = selectedMentions.value.filter((entry) => entry.ref !== item.ref); text.value = text.value.replace('@' + item.nick + ' ', '') }
 function selectAll() { mentionAll.value = true; showMentions.value = false }
 
+function applyDirectory(result) {
+  channelRows.value = result.channels
+  channelsLoaded.value = true
+  currentBuilding.value = result.currentBuilding || null
+  mute.value = result.mute || result.moderation || null
+  channelsError.value = ''
+}
+
 async function loadChannels() {
   const owner=ownerKey.value
   if(channelsPending?.owner===owner)return channelsPending.job
@@ -284,24 +296,39 @@ async function performLoadChannels(owner) {
     const result = await api('/api/messages/channels', { auth: 'optional' })
     if (disposed || request !== channelGeneration || owner !== ownerKey.value) return
     if (!Array.isArray(result.channels)) throw new Error('频道列表未返回')
-    channelRows.value = result.channels
-    channelsLoaded.value = true
-    currentBuilding.value = result.currentBuilding || null
-    mute.value = result.mute || result.moderation || null
-    channelsError.value = ''
+    directoryVerified = true
+    communityViewCache.save(owner, 'directory', result)
+    applyDirectory(result)
   } catch (problem) {
     if (!disposed && request === channelGeneration && owner === ownerKey.value) {
-      if ([401, 403].includes(problem?.status)) { channelRows.value = []; channelsLoaded.value = false }
+      if ([401, 403].includes(problem?.status)) {
+        communityViewCache.clear(owner)
+        directoryVerified = false
+        channelRows.value = []; channelsLoaded.value = false
+        messages.value = []; messagesLoaded.value = false; hasMore.value = false
+      }
       channelsError.value = channelsLoaded.value || channelRows.value.length ? '频道列表暂未更新，保留当前目录。' : '频道列表加载失败，请重试。'
     }
   }
   finally { if (!disposed && request === channelGeneration) channelsLoading.value = false }
 }
 
-async function load(append = false) {
-  if (!currentChannel.value || (append && loading.value)) return
+async function load(append = false, replacePending = false) {
+  if (!channelCode.value || (append && (!currentChannel.value || loading.value))) return
+  const requestScope = scope.value
+  if (!append && !replacePending && messagesPending?.scope === requestScope) return messagesPending.job
+  const job = performLoadMessages(append)
+  if (!append) messagesPending = { scope: requestScope, job }
+  try { return await job }
+  finally { if (messagesPending?.job === job) messagesPending = null }
+}
+
+async function performLoadMessages(append) {
   const request = ++generation
   const requestScope = scope.value
+  const owner = ownerKey.value
+  const key = snapshotKey.value
+  const channel = channelCode.value
   const targetPage = append ? page.value + 1 : 1
   loading.value = true
   error.value = ''
@@ -310,8 +337,9 @@ async function load(append = false) {
     if (machineId.value) query.set('machineId', machineId.value)
     const data = await api('/api/messages?' + query, { auth: 'optional' })
     if (disposed || request !== generation || requestScope !== scope.value) return
-    if (!Array.isArray(data.messages)) throw new Error('留言列表未返回，请重试')
+    if (!Array.isArray(data.messages) || (data.channel && data.channel !== channel)) throw new Error('留言列表未返回，请重试')
     const rows = data.messages
+    if (!append) communityViewCache.save(owner, key, data)
     messages.value = append ? [...messages.value, ...rows.filter((m) => !messages.value.some((old) => old.id === m.id))] : rows
     messagesLoaded.value = true
     page.value = targetPage
@@ -321,7 +349,10 @@ async function load(append = false) {
     nextTick(() => reader.schedule())
   } catch (e) {
     if (!disposed && request === generation && requestScope === scope.value) {
-      if ([401, 403].includes(e?.status)) { messages.value = []; hasMore.value = false; messagesLoaded.value = false }
+      if ([401, 403].includes(e?.status)) {
+        communityViewCache.invalidate(owner, key)
+        messages.value = []; hasMore.value = false; messagesLoaded.value = false
+      }
       error.value = friendlyError(e, '留言读取失败，请重试')
     }
   }
@@ -341,10 +372,12 @@ async function loadMachines() {
 
 async function refresh() {
   if (!channelCode.value) return Promise.all([loadChannels(), loadNoticeCounts()])
-  if (!currentChannel.value) { await loadChannels(); if (!currentChannel.value) return }
-  // Message content does not wait for the slower equipment/queue interface.
-  if (!isPublic.value && !machines.value.length) loadMachines()
-  await load(false)
+  const target = scope.value
+  const directory = directoryVerified && currentChannel.value ? null : loadChannels()
+  const firstPage = load(false)
+  if (directory) await directory
+  if (scope.value === target && !isPublic.value && !machines.value.length) void loadMachines()
+  return firstPage
 }
 function replyTo(message) { if (!requireLogin()) return; reply.value = message; sendError.value = ''; nextTick(() => document.getElementById('message-composer')?.focus()) }
 
@@ -371,7 +404,7 @@ async function send() {
       if (reply.value?.id === requestReply?.id) reply.value = null
       if (attachment.value === requestAttachment) clearAttachment()
       selectedMentions.value = []; mentionAll.value = false; announcement.value = false
-      await load(false)
+      await load(false, true)
     } else if (drafts.get(requestScope)?.text === requestText) { drafts.delete(requestScope); if (requestAttachment?.preview) URL.revokeObjectURL(requestAttachment.preview) }
     showToast('已发送')
   } catch (e) {
@@ -387,7 +420,12 @@ async function remove(message) {
   moderatingId.value = 'delete:' + message.id
   try {
     await api('/api/messages/' + encodeURIComponent(message.id), { method: 'DELETE' })
-    if (!disposed && requestScope === scope.value) { messages.value = messages.value.filter((m) => m.id !== message.id); if (reply.value?.id === message.id) reply.value = null }
+    if (!disposed && requestScope === scope.value) {
+      communityViewCache.invalidate(ownerKey.value, snapshotKey.value)
+      messages.value = messages.value.filter((m) => m.id !== message.id)
+      if (reply.value?.id === message.id) reply.value = null
+      void load(false, true)
+    }
     showToast('已删除')
   } catch (e) { showToast(friendlyError(e, '删除失败')) }
   finally { if (!disposed) moderatingId.value = '' }
@@ -399,7 +437,7 @@ async function togglePin(message) {
   moderatingId.value = 'pin:' + message.id
   try {
     await api('/api/messages/' + encodeURIComponent(message.id) + '/pin', { method: 'POST', body: { pinned: !message.pinned } })
-    if (!disposed && requestScope === scope.value) await load(false)
+    if (!disposed && requestScope === scope.value) await load(false, true)
     showToast(message.pinned ? '已取消置顶' : '已置顶')
   } catch (e) { showToast(friendlyError(e, '置顶操作失败')) }
   finally { if (!disposed) moderatingId.value = '' }
@@ -419,6 +457,16 @@ async function confirmMute(action) {
   finally { if (!disposed) moderatingId.value = '' }
 }
 
+watch(ownerKey, (owner) => {
+  communityViewCache.setSession(owner)
+  channelGeneration++
+  directoryVerified = false
+  channelRows.value = []; channelsLoaded.value = false; channelsLoading.value = false; channelsError.value = ''
+  currentBuilding.value = null; mute.value = null; mentionCounts.value = {}
+  const cached = communityViewCache.peek(owner, 'directory')
+  if (cached) applyDirectory(cached)
+}, { immediate: true, flush: 'sync' })
+
 watch(scope, (next) => {
   if (activeScope) drafts.set(activeScope, { text: text.value, reply: reply.value, attachment: attachment.value, mentions: selectedMentions.value, mentionAll: mentionAll.value, announcement: announcement.value })
   activeScope = next
@@ -430,12 +478,14 @@ watch(scope, (next) => {
   generation++; machineGeneration++
   reader.reset(); mediaPreviews.value = new Set(); draftVideoFullscreen.value = false
   readRepairScope=''
-  messages.value = []; messagesLoaded.value = false; machines.value = []; error.value = ''; sendError.value = ''; hasMore.value = false; page.value = 1
+  const cached = currentChannel.value ? communityViewCache.peek(ownerKey.value, snapshotKey.value) : null
+  messages.value = cached?.messages || []; messagesLoaded.value = Boolean(cached)
+  machines.value = []; error.value = ''; sendError.value = ''; hasMore.value = Boolean(cached?.pagination?.hasMore); page.value = 1
+  if (cached) mute.value = cached.mute || cached.moderation || null
+  messagesPending = null
   loading.value = false; refreshing.value = false; showMute.value = false
   refresh()
 }, { immediate: true })
-watch(ownerKey, () => { channelGeneration++; channelRows.value=[]; channelsLoaded.value = false; channelsError.value = ''; currentBuilding.value = null; mute.value = null; mentionCounts.value = {}; loadChannels(); loadNoticeCounts() }, {flush:'sync'})
-watch(() => Boolean(currentChannel.value), (available) => { if (available && channelCode.value && !messages.value.length && !loading.value) refresh() })
 const transport = createChannelTransport({ configure: (channel) => user.isLoggedIn && !machineId.value ? api('/api/messages/realtime?channel=' + encodeURIComponent(channel), { silent: true }) : Promise.resolve({ enabled: false }), refresh: () => { if (!loading.value && !sending.value && page.value === 1) refresh() }, onState: (state) => { transportState.value = state } })
 watch(() => [channelCode.value, machineId.value, ownerKey.value, Boolean(currentChannel.value)], () => { if (channelCode.value && currentChannel.value) transport.start(channelCode.value); else transport.stop() }, { immediate: true })
 watch(text, (value, old) => { if (value.endsWith('@') && value.length > old.length) openMentions() })
@@ -443,7 +493,6 @@ watch(()=>[showMute.value,showReport.value,showMentions.value,showAdd.value,show
 function onVisible() { cancelHold(); reader.reset(); clock.value = Date.now(); transport.visibilityChanged(); if (document.visibilityState === 'visible') { if(!channelCode.value)refresh();else reader.schedule() } }
 function onScroll() { cancelHold(); reader.schedule() }
 onMounted(() => {
-  if (!channelsLoading.value && !channelsLoaded.value) loadChannels()
   ticker = setInterval(() => { if (document.visibilityState === 'visible') clock.value = Date.now() }, 30000)
   document.addEventListener('visibilitychange', onVisible)
   document.addEventListener('fullscreenchange', onFullscreenChange)

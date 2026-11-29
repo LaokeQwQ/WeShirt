@@ -46,6 +46,7 @@ import { machineLabels, projectMachinePlacement } from '../packages/core/machine
 import { readCalibrationSettings, projectCalibratedBoard, calibrateMachineBoard, invalidateMachineCalibration } from '../packages/core/machine-time-calibration.js'
 import { configureMachineDocuments } from '../packages/core/machine-documents.js'
 import { communitySnapshot } from './community-snapshot.js'
+import { readMany } from '../packages/core/site-store.js'
 import { resolveMachineTime } from '../packages/core/machine-time.js'
 import { registerMachineTimeCalibrationRoutes } from './machine-time-calibration.js'
 import { registerQueueNoticeRoutes } from './queue-reminders.js'
@@ -1106,8 +1107,17 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
   )
 
   const isPickupRequest = c => c.req.method === 'POST' && /^\/api\/tasks\/[^/]+\/take$/.test(c.req.path)
-  const requestReadStore=c=>isPickupRequest(c)||['GET','HEAD'].includes(c.req.method)&&c.req.path.startsWith('/api/messages')?communitySnapshot(c,store).store:store
-  const authenticateRequest=async c=>{const uid=await bearerUser(c,env);return uid?requestReadStore(c).get('user:'+uid,null):null}
+  const isRead = c => c.req.method === 'GET' || c.req.method === 'HEAD'
+  const isBoardRead = c => isRead(c) && c.req.path === '/api/machines'
+  const isTaskRead = c => isRead(c) && c.req.path === '/api/tasks'
+  const isCommunityRead = c => isRead(c) && c.req.path.startsWith('/api/messages')
+  const requestReadStore = c => isPickupRequest(c) || isTaskRead(c) || isBoardRead(c) || isCommunityRead(c) ? communitySnapshot(c,store).store : store
+  const authenticateRequest = async c => {
+    const prepared = c.get('preparedReadUser')
+    if (prepared) return prepared
+    const uid = await bearerUser(c,env)
+    return uid ? requestReadStore(c).get('user:'+uid,null) : null
+  }
   app.use('/api/*',async(c,next)=>{
     await next()
     const vary=new Set((c.res.headers.get('Vary')||'').split(',').map(value=>value.trim()).filter(Boolean));vary.add('Authorization');vary.add('X-Admin-Token');c.header('Vary',[...vary].join(', '))
@@ -1143,20 +1153,53 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
   // They do not depend on mutable machine settings or web DingTalk credentials.
   const staticRuntimeReads = new Set(['/api/health', '/api/site', '/api/mobile/config', '/api/auth/me', '/api/user/permissions', '/api/assistant/history'])
   const nativeAuthWrites = new Set(['/api/mobile/auth/challenge', '/api/mobile/auth/exchange', '/api/mobile/auth/refresh', '/api/mobile/auth/logout'])
+  const boardEntries = building => [
+    [`machines:${building}`, null], ['meta:sync', {}], [`faults:${building}`, {}],
+    [`mapping:${building}`, null], [`operations:health:${building}`, {}], [`occupancy:${building}`, {}],
+  ]
+  // These requests only need site credentials when a background sync actually
+  // starts. Begin the display and policy reads together, then authorize the result.
+  app.use('/api/*', async (c, next) => {
+    const path = c.req.path
+    const boardRead = isBoardRead(c)
+    const chatRead = isRead(c) && (path === '/api/messages' || path === '/api/messages/channels')
+    if (!boardRead && !chatRead) return next()
+    const uid = await bearerUser(c, baseEnv)
+    const source = requestReadStore(c)
+    const prepare = promise => { promise.catch(() => {}); return promise }
+    const site = prepare(getSiteConfig(source))
+    const user = uid ? source.get('user:' + uid, null) : Promise.resolve(null)
+    c.set('preparedReadUser', prepare(user))
+    c.set('preparedReadSite', site)
+    if (uid) {
+      prepare(source.get('access:user:' + uid, null))
+      if (chatRead) {
+        prepare(source.get('meta:siteAdmins', []))
+        prepare(source.get('moderation:mutes', {}))
+      }
+    }
+    const defaultBuilding = baseEnv.BUILDING_ID || 'b1'
+    if (boardRead) {
+      const building = c.req.query('building') || defaultBuilding
+      c.set('preparedBoard', {
+        building, snapshot: prepare(readMany(store, boardEntries(building))),
+        // Reading a new calibration document may initialize it. Only prefetch
+        // the deployment's own partition before confirming a board exists.
+        calibration: building === defaultBuilding ? prepare(readCalibrationSettings(store, building)) : null,
+      })
+    } else {
+      prepare(source.get(`messages:${defaultBuilding}`, []))
+    }
+    await next()
+  })
   app.use('/api/*', async (c, next) => {
     const { method, path } = c.req
     const read = method === 'GET' || method === 'HEAD'
-    if (isPickupRequest(c) || (read && staticRuntimeReads.has(path)) ||
+    if (isPickupRequest(c) || isTaskRead(c) || isBoardRead(c) || isCommunityRead(c) || (read && staticRuntimeReads.has(path)) ||
         (method === 'POST' && nativeAuthWrites.has(path)) ||
         ((read || method === 'PUT') && /^\/api\/mobile\/installations\/[^/]+$/.test(path))) return next()
-    const source = requestReadStore(c)
-    const site = getSiteConfig(source)
-    if (read && path.startsWith('/api/messages')) {
-      c.set('communitySiteSnapshot', await site)
-      return next()
-    }
-    const [snapshot, runtime] = await Promise.all([site, loadSiteRuntime(source, baseEnv, site)])
-    if (source !== store) c.set('communitySiteSnapshot', snapshot)
+    const site = getSiteConfig(store)
+    const [snapshot, runtime] = await Promise.all([site, loadSiteRuntime(store, baseEnv, site)])
     env = { ...runtime, SITE_BUILDINGS: snapshot.buildings }
     await next()
   })
@@ -1190,7 +1233,7 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
     }
   }
 
-  async function refreshIfStale(c, entry, meta = null) {
+  async function refreshIfStale(c, entry, meta = null, readRuntime = null) {
     const hasBoard = Boolean(entry && entry.board)
     meta = (meta ?? await store.get('meta:sync', null).catch(() => null)) || {}
     const now = Date.now()
@@ -1205,7 +1248,7 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
 
     const task =
       inflightSync ||
-      (inflightSync = runSync(env, store, { mobileAtomicStore }).finally(() => {
+      (inflightSync = Promise.resolve().then(async () => runSync(readRuntime ? await readRuntime() : env, store, { mobileAtomicStore })).catch(() => null).finally(() => {
         inflightSync = null
       }))
 
@@ -1237,11 +1280,11 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
   // 只要用户打开任意需要看板的页面，就顺带把同步推一下。
   // 之前只有 /api/machines 会触发，用户直接进「我的洗衣」就永远不触发，
   // 表现就是「洗完没人提醒」。
-  function kickSync(c, cachedEntry) {
+  function kickSync(c, cachedEntry, readRuntime) {
     const entry = cachedEntry === undefined ? store.get(`machines:${env.BUILDING_ID || 'b1'}`, null) : Promise.resolve(cachedEntry)
     const ctx = execCtxOf(c)
     const job = entry
-      .then((e) => refreshIfStale(c, e))
+      .then((e) => refreshIfStale(c, e, null, readRuntime))
       .catch(() => null)
     if (ctx && typeof ctx.waitUntil === 'function') {
       try {
@@ -1253,7 +1296,7 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
   }
 
 
-  registerPermissionMiddleware(app,{store,env,authenticate:authenticateRequest,checkSuperAdmin:c=>checkSuperAdmin(c,env)})
+  registerPermissionMiddleware(app,{store,env,readStore:requestReadStore,authenticate:authenticateRequest,checkSuperAdmin:c=>checkSuperAdmin(c,env)})
 
   // 身份、后台和私有活动始终禁止共享缓存。
   app.use('/api/*', async(c,next)=>{ await next(); if (!['/api/machines','/api/announcements','/api/push/key'].includes(c.req.path)) c.header('Cache-Control','no-store'); c.header('Referrer-Policy','no-referrer') })
@@ -1730,33 +1773,24 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
   // 看板（公开；无看板时尝试补一次同步）
   app.get('/api/machines', async (c) => {
     const dorm = c.req.query('dorm') || ''
-    const catalog = env.SITE_BUILDINGS
-    const defaultBuilding = env.BUILDING_ID || 'b1'
-    const buildingId = c.req.query('building') || defaultBuilding
-    const mayFallback = Boolean(dorm && catalog?.some(row => row.code === dorm && row.enabled !== false) &&
-      buildingId === defaultBuilding && !c.req.header('authorization') && !c.req.header('x-admin-token') &&
-      !c.req.header('cookie') && !c.req.query('token'))
+    const { building: buildingId, snapshot, calibration: pendingCalibration } = c.get('preparedBoard')
+    let catalog, mayFallback = false
     try {
+      const site = await c.get('preparedReadSite')
+      catalog = site.buildings
       if (dorm && !normalizeDormBuilding(dorm, catalog)) return apiErr('bad_param', '住宿楼无效')
-      let [entry, sync] = await Promise.all([
-        store.get(`machines:${buildingId}`, null),
-        store.get('meta:sync', {}),
-      ])
+      mayFallback = Boolean(dorm && buildingId === (baseEnv.BUILDING_ID || 'b1') &&
+        !c.req.header('authorization') && !c.req.header('x-admin-token') && !c.req.header('cookie') && !c.req.query('token'))
+      let values = await snapshot
       // 数据超过 STALE_MS（默认 30s）就顺带刷新，前端轮询即可拿到接近实时的状态
-      if (await refreshIfStale(c, entry, sync)) {
-        [entry, sync] = await Promise.all([store.get(`machines:${buildingId}`, null), store.get('meta:sync', {})])
-      }
+      const refreshed = await refreshIfStale(c, values[0], values[1], async () => ({ ...await loadSiteRuntime(store, baseEnv, site), SITE_BUILDINGS: catalog }))
+      if (refreshed) values = await readMany(store, boardEntries(buildingId))
+      const [entry, sync, overrides, savedMapping, health, savedOccupancy] = values
       if (!entry || !entry.board) {
         return apiErr('board_unavailable', '看板正在同步，稍后再试', 503)
       }
       // 二次确认「已恢复」的机器：海乐仍报故障时，看板改成可再上报，不继续当故障机
-      const [overrides, savedMapping, health, calibration, savedOccupancy] = await Promise.all([
-        store.get(`faults:${buildingId}`, {}),
-        store.get(`mapping:${buildingId}`, null),
-        store.get(`operations:health:${buildingId}`, {}),
-        readCalibrationSettings(store,buildingId),
-        store.get(`occupancy:${buildingId}`,{}),
-      ])
+      const calibration = await (!refreshed && pendingCalibration || readCalibrationSettings(store, buildingId))
       const slotMap = savedMapping?.mapping || {}
       const map = overrides && typeof overrides === 'object' ? overrides : {}
       let board = applyMachineHealth(projectCalibratedBoard(entry.board, calibration, { mapping: slotMap }), health)
@@ -1777,7 +1811,8 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
       const inDorm = dorm ? new Set(filterDormFloors(board, dorm, catalog).flatMap(floor => floor.machines.map(machine => String(machine.id)))) : null
       const occupancy=Object.fromEntries(Object.entries(savedOccupancy||{}).filter(([id,entry])=>(!inDorm || inDorm.has(id))&&typeof entry?.userId==='string'&&entry.userId))
       const ownerIds=[...new Set(Object.values(occupancy).map(entry=>entry.userId))]
-      const tasksByUser=new Map(await Promise.all(ownerIds.map(async id=>[id,await store.get('tasks:'+id,[])])))
+      const ownerTasks = await readMany(store, ownerIds.map(id => ['tasks:' + id, []]))
+      const tasksByUser = new Map(ownerIds.map((id, index) => [id, ownerTasks[index]]))
       board=applyRegisteredAvailability(board,{occupancy,tasksByUser})
       const tasksByMachine = new Map(Object.entries(occupancy).map(([machineId, entry]) => {
         const tasks=tasksByUser.get(entry.userId)
@@ -1852,29 +1887,32 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
     try {
       // 打开「我的洗衣」也推动一次看板同步：
       // 提醒是同步里发的，如果只有 3D 页面才触发，直接进这个页面的用户就永远收不到。
-      const userId = await bearerUser(c, env)
+      const userId = await bearerUser(c, baseEnv)
       if (!userId) return apiErr('unauthorized', '登录过期了，刷新一下', 401)
-      const bid = env.BUILDING_ID || 'b1'
-      const [list, savedMapping, cachedBoard, calibration, taskOccupancy, health] = await Promise.all([
-        pruneUserTasks(store, env.BUILDING_ID, userId),
-        store.get(`mapping:${env.BUILDING_ID || 'b1'}`, null),
-        store.get(`machines:${env.BUILDING_ID || 'b1'}`, null),
-        readCalibrationSettings(store,bid),
-        store.get(`occupancy:${bid}`, {}),
-        store.get(`operations:health:${bid}`, {}),
+      const bid = baseEnv.BUILDING_ID || 'b1'
+      const [snapshot, calibration] = await Promise.all([
+        readMany(requestReadStore(c), [[`tasks:${userId}`, []], [`mapping:${bid}`, null], [`machines:${bid}`, null],
+          [`occupancy:${bid}`, {}], [`operations:health:${bid}`, {}]]),
+        readCalibrationSettings(store, bid),
       ])
+      const [saved, savedMapping, cachedBoard, taskOccupancy, health] = snapshot
+      const nowMs = Date.now()
+      const list = retainedTasks(saved, nowMs)
+      if (Array.isArray(saved) && list.length !== saved.length) {
+        const cleanup = pruneUserTasks(store, bid, userId, nowMs)
+        await persistAudit(c, cleanup.catch(() => {}))
+      }
       // A post-registration reload must return the saved task immediately;
       // stale upstream synchronization and notification delivery run separately.
-      kickSync(c, cachedBoard)
+      kickSync(c, cachedBoard, () => loadSiteRuntime(store, baseEnv))
       const healthyBoard = cachedBoard?.board && applyMachineHealth(cachedBoard.board, health)
       const registeredBoard = applyRegisteredAvailability(healthyBoard, { occupancy:taskOccupancy, tasksByUser:new Map([[userId,list]]) })
       const calibratedBoard = projectCalibratedBoard(registeredBoard, calibration, { mapping: savedMapping?.mapping || {} })
-      const boardMachines = calibratedBoard?.floors?.flatMap((f) => f.machines) || []
-      const now = nowISO()
-      const nowMs = Date.now()
+      const boardMachines = new Map((calibratedBoard?.floors || []).flatMap(floor => floor.machines.map(machine => [String(machine.id), machine])))
+      const now = new Date(nowMs).toISOString()
       const tasks = await Promise.all(
         (Array.isArray(list) ? list : []).map(async (t) => {
-          const machine = boardMachines.find(m => String(m.id) === String(t.machineId))
+          const machine = boardMachines.get(String(t.machineId))
           const holder = taskOccupancy?.[t.machineId]
           const currentTask = !t.done && !t.takenAt && ownsTaskOccupancy(holder, t, userId)
           // Old occupancy rows without a cycle ID or start time are tolerated by
@@ -1890,7 +1928,7 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
             ...taskDetailsView(t),
             machineId: t.machineId,
             machineName: t.machineName,
-            kind: machineKind(boardMachines.find((m) => String(m.id) === String(t.machineId)) || { id: t.machineId, name: t.machineName, kind: t.kind }, savedMapping?.mapping || {}),
+            kind: machineKind(machine || { id: t.machineId, name: t.machineName, kind: t.kind }, savedMapping?.mapping || {}),
             mode:t.mode||'duration', minutes:t.minutes, timingSource:time.source, estimated:time.source!=='upstream',
             currentTask:matchedCycle, machineState:matchedCycle ? machine?.state || 'unknown' : 'unknown',
             timingObservedAt:matchedCycle && machine ? time.observedAt : null,
@@ -1932,7 +1970,7 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
     const taskKey = `tasks:${userId}`
     const occupancyKey = `occupancy:${buildingId}`
     const receipt = await withTaskMutation(store, buildingId, async () => {
-      const [list, occupancy] = await Promise.all([store.get(taskKey, []), store.get(occupancyKey, {})])
+      const [list, occupancy] = await readMany(store, [[taskKey, []], [occupancyKey, {}]])
       const records = Array.isArray(list) ? list : []
       const existing = records.find((record) => record?.id === id)
       if (!existing) return null

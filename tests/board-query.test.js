@@ -63,6 +63,27 @@ test('过期缓存重新读取，不将残缺响应缓存成空看板', async ()
   assert.equal(calls, 3)
 })
 
+test('楼栋看板切换可立即读取本楼快照，同时重新请求过期数据', async () => {
+  let now = 10000
+  let calls = 0
+  let release
+  const load = createBoardQuery(async () => {
+    const revision = ++calls
+    if (revision === 2) await new Promise((resolve) => { release = resolve })
+    return { board: { floors: [], dormBuilding: 'guiyuan', updatedAt: `2026-01-01T00:0${revision}:00Z` } }
+  }, { now: () => now })
+  const first = await load({ dorm: 'guiyuan' })
+  now += 6000
+  const refresh = load({ dorm: 'guiyuan' })
+  assert.equal(load.peek('guiyuan'), first)
+  assert.equal(load.peek('liuyuan'), null)
+  await Promise.resolve()
+  release()
+  const updated = await refresh
+  assert.equal(load.peek('guiyuan'), updated)
+  assert.notEqual(load.peek('guiyuan'), first)
+})
+
 test('住宿楼筛选尊重已绑定桂园的别名，避免跨楼重复和错误机位', () => {
   const board = { slotMapping: { D1: 'alias' }, floors: [{ code: '1', machines: [
     { id: 'alias', name: '柳园西' }, { id: 'l1', name: '柳园1号机' },
