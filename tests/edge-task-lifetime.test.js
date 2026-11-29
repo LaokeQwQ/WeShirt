@@ -353,3 +353,15 @@ test('storage probe reads from CloudBase across independent Pages runtimes', asy
   assert.equal(diagnostic.persistent, true)
   assert.equal(diagnostic.hits, 2)
 })
+test('the board test gate keeps normal requests on the existing path', async () => {
+  let upstreamCalls = 0
+  const { request } = cloudBoardFixture(async () => { upstreamCalls++; return cloudBoardResponse() })
+  const guarded = { CLOUDBASE_BOARD_READ_TEST_TOKEN: 'test-gate-fixture' }
+  const reply = await request(undefined, undefined, guarded)
+  assert.equal(reply.status, 200)
+  assert.equal(reply.headers.get('x-weshirt-board-source'), null)
+  assert.equal(upstreamCalls, 0)
+  const verified = await request(undefined, { headers: { 'X-WeShirt-Board-Test': 'test-gate-fixture' } }, guarded)
+  assert.equal(verified.headers.get('x-weshirt-board-source'), 'cloudbase')
+  assert.equal(upstreamCalls, 1)
+})

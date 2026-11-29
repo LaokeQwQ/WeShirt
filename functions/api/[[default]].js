@@ -10,18 +10,18 @@ const CLOUD_GATEWAY_HOSTNAME = /^(?:[a-z0-9-]+\.[a-z0-9-]+\.app|[a-z0-9-]+\.serv
 
 function boardReadTarget(request, env) {
   if (!env.CLOUDBASE_BOARD_READ_URL || !/^[a-zA-Z0-9_-]{32,128}$/.test(env.CLOUDBASE_BOARD_READ_SECRET || '')) return null
-  if (request.method !== 'GET' || ['authorization', 'x-admin-token', 'cookie'].some(name => request.headers.has(name))) return null
+  if (request.method !== 'GET' || ['authorization', 'x-admin-token', 'cookie'].some(name => request.headers.get(name) !== null)) return null
+  if (env.CLOUDBASE_BOARD_READ_TEST_TOKEN && request.headers.get('x-weshirt-board-test') !== env.CLOUDBASE_BOARD_READ_TEST_TOKEN) return null
   const url = new URL(request.url)
-  if (url.pathname !== '/api/machines' || [...url.searchParams].length !== 1) return null
-  const dorm = url.searchParams.get('dorm')
-  if (!/^[a-z][a-z0-9_-]{0,31}$/.test(dorm || '')) return null
+  if (url.pathname !== '/api/machines') return null
+  const dorm = /^\?dorm=([a-z][a-z0-9_-]{0,31})$/.exec(url.search)?.[1]
+  if (!dorm) return null
 
   let target
   try { target = new URL(env.CLOUDBASE_BOARD_READ_URL) } catch { return null }
   if (target.protocol !== 'https:' || !CLOUD_GATEWAY_HOSTNAME.test(target.hostname) || target.port ||
       target.username || target.password || /[?#]/.test(target.href) || target.pathname === '/') return null
-  target.search = new URLSearchParams({ route: 'machines', dorm })
-  return { target, dorm }
+  return { url: target.href + '?route=machines&dorm=' + dorm, dorm }
 }
 
 function isFreshBoard({ board, freshness }, dorm, now) {
@@ -38,47 +38,48 @@ function isFreshBoard({ board, freshness }, dorm, now) {
 }
 
 async function readCloudBoard(request, env, fetchImpl) {
-  const input = boardReadTarget(request, env)
-  if (!input) return null
-  const controller = new AbortController()
   let timer
-  const deadline = new Promise(resolve => {
-    timer = setTimeout(() => {
-      controller.abort()
-      resolve(null)
-    }, BOARD_READ_TIMEOUT_MS)
-  })
-  const read = async () => {
-    const upstream = await fetchImpl(input.target.href, {
-      method: 'GET', redirect: 'error', signal: controller.signal,
-      headers: { Authorization: 'Bearer ' + env.CLOUDBASE_BOARD_READ_SECRET },
+  try {
+    const input = boardReadTarget(request, env)
+    if (!input) return null
+    const controller = new AbortController()
+    const deadline = new Promise(resolve => {
+      timer = setTimeout(() => {
+        controller.abort()
+        resolve(null)
+      }, BOARD_READ_TIMEOUT_MS)
     })
-    const eventId = upstream.headers.get('X-Event-ID') || ''
-    if (controller.signal.aborted || upstream.status !== 200 || !/^evt_[a-f0-9]{24}$/.test(eventId) ||
-        !/^application\/json(?:\s*;|$)/i.test(upstream.headers.get('Content-Type') || '')) {
-      upstream.body?.cancel().catch(() => {})
-      return null
+    const read = async () => {
+      const upstream = await fetchImpl(input.url, {
+        method: 'GET', redirect: 'error', signal: controller.signal,
+        headers: { Authorization: 'Bearer ' + env.CLOUDBASE_BOARD_READ_SECRET },
+      })
+      const eventId = upstream.headers.get('X-Event-ID') || ''
+      if (controller.signal.aborted || upstream.status !== 200 || !/^evt_[a-f0-9]{24}$/.test(eventId) ||
+          !/^application\/json(?:\s*;|$)/i.test(upstream.headers.get('Content-Type') || '')) {
+        upstream.body?.cancel().catch(() => {})
+        return null
+      }
+      const bytes = await readStreamBytes(upstream.body, BOARD_MAX_BYTES)
+      if (!bytes) return null
+      const data = JSON.parse(new TextDecoder().decode(bytes))
+      if (!data || !isFreshBoard(data, input.dorm, Date.now())) return null
+      return new Response(bytes.buffer, {
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Referrer-Policy': 'no-referrer',
+          'Access-Control-Allow-Origin': request.headers.get('origin') || '*',
+          'Access-Control-Expose-Headers': 'X-Event-ID, X-WeShirt-Board-Source',
+          'Vary': 'Origin, Authorization, X-Admin-Token, Cookie',
+          'X-Event-ID': eventId,
+          'X-WeShirt-Board-Source': 'cloudbase',
+        },
+      })
     }
-    const bytes = await readStreamBytes(upstream.body, BOARD_MAX_BYTES)
-    if (!bytes) return null
-    const data = JSON.parse(new TextDecoder().decode(bytes))
-    if (!data || !isFreshBoard(data, input.dorm, Date.now())) return null
-    return new Response(bytes.buffer, {
-      headers: {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'no-store',
-        'Referrer-Policy': 'no-referrer',
-        'Access-Control-Allow-Origin': request.headers.get('origin') || '*',
-        'Access-Control-Expose-Headers': 'X-Event-ID, X-WeShirt-Board-Source',
-        'Vary': 'Origin, Authorization, X-Admin-Token, Cookie',
-        'X-Event-ID': eventId,
-        'X-WeShirt-Board-Source': 'cloudbase',
-      },
-    })
-  }
-  try { return await Promise.race([read(), deadline]) }
-  catch { return null }
-  finally { clearTimeout(timer) }
+    return await Promise.race([read(), deadline])
+  } catch { return null }
+  finally { if (timer !== undefined) clearTimeout(timer) }
 }
 
 function unavailable(request) {
@@ -106,8 +107,10 @@ export function createPagesHandler({ fetch: fetchImpl = globalThis.fetch } = {})
       if (!store) return unavailable(context.request)
       app = createApp({ store, env: { ...env, __STORE_INFO__: { kind: 'cloudbase-postgres', name: null } } })
     }
-    const board = await readCloudBoard(context.request, env, fetchImpl)
-    if (board) return board
+    if (env.CLOUDBASE_BOARD_READ_URL && context.request.method === 'GET') {
+      const board = await readCloudBoard(context.request, env, fetchImpl)
+      if (board) return board
+    }
     // Preserve the Pages lifetime of the background sync and notification work.
     const executionCtx = typeof context.waitUntil === 'function'
       ? { waitUntil: task => context.waitUntil(task) }
