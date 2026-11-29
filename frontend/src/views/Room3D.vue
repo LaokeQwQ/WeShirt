@@ -2750,7 +2750,7 @@ function onPointerUp(e) {
   pointerHits.length = 0
   const hits = pointerRay.intersectObjects(clickTargets, false, pointerHits)
   if (!hits.length) {
-    clearSelection() // 点空处收起面板
+    if (selected.value || facility.value) clearSelection() // 浏览全景时保留当前观察角度
     return
   }
   const hit = hits[0].object
@@ -2786,7 +2786,8 @@ function onPointerUp(e) {
 
   // 使用须知：相机对准 4 号和 5 号中间那两块牌子
   if (hit.userData.notice) {
-    facility.value = null
+    selected.value = null
+    facility.value = hit.userData.notice
     cameraGoal = {
       pos: new THREE.Vector3(-0.85, 1.5, 0.58),
       target: new THREE.Vector3(-2.0, 1.55, 0.58)
@@ -2803,12 +2804,15 @@ function onPointerUp(e) {
 
 // 选中某台机器并飞相机（?focus=N 可直接触发，回归截图用）
 function focusMachine(m) {
+  const changedMachine = selected.value?.no !== m.no
   roomTrack('room_interaction', { action: 'select', kind: m.kind || 'washer' })
   facility.value = null
   selected.value = { no: m.no, kind: m.kind || 'washer', ...m.data }
   // 换机器就重置登记方式：有剩余时间默认「跟着机器」
-  resetRegisterMode()
-  panelTab.value = 'register'
+  if (changedMachine) {
+    resetRegisterMode()
+    panelTab.value = 'register'
+  }
   const facing = m.slotFacing
   cameraGoal = {
     pos: new THREE.Vector3(m.group.position.x + facing * 1.55, 0.95, m.group.position.z + 0.12),
@@ -2827,9 +2831,11 @@ function switchMachine(dir) {
   if (!selected.value) return
   const idx = NAV_ORDER.indexOf(selected.value.no)
   if (idx < 0) return
-  const next = NAV_ORDER[(idx + dir + NAV_ORDER.length) % NAV_ORDER.length]
-  const m = machines.find((x) => x.no === next)
-  if (m?.data) focusMachine(m)
+  for (let step = 1; step < NAV_ORDER.length; step++) {
+    const next = NAV_ORDER[(idx + dir * step + NAV_ORDER.length) % NAV_ORDER.length]
+    const machine = machines.find((item) => item.no === next)
+    if (machine?.data) { focusMachine(machine); return }
+  }
 }
 
 function selectSlot(no) {
@@ -2856,6 +2862,8 @@ function onStageKeydown(event) {
 function clearSelection() {
   selected.value = null
   facility.value = null
+  stageRef.value?.focus({ preventScroll: true })
+  if (reducedMotion) { resetCamera(); return }
   // 收起面板时相机飞回默认全景
   if (camera && controls) {
     const cam = defaultCam()
