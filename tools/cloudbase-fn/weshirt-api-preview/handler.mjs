@@ -92,6 +92,7 @@ export function createApiPreviewHandler({ rdb, env = {} } = {}) {
     if (!configured) return error(503, 'preview_unavailable')
     if (!['GET', 'HEAD'].includes(method)) return error(405, 'method_not_allowed')
     const input = parseRoute(event)
+    if (env.WESHIRT_BOARD_ONLY === 'true' && input?.route !== 'machines') return error(404, 'not_found')
     if (env.WESHIRT_PREVIEW_PUBLIC_HEALTH === 'true' && input?.route === 'health') {
       return safeReply(200, eventId, method === 'HEAD' ? '' : '{"ok":true}')
     }

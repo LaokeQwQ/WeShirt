@@ -9,8 +9,27 @@ const storageEnv = {
   HAIER_MODE: 'mock', BUILDING_ID: 'b1',
 }
 
-function createBridge(rows, beforeGet = async () => {}, observe = () => {}) {
+const cloudBoardEnv = {
+  ...storageEnv,
+  CLOUDBASE_BOARD_READ_URL: 'https://example-env.ap-test.app.tcloudbase.com/read-board',
+  CLOUDBASE_BOARD_READ_SECRET: 'synthetic-board-secret-for-edge-fast-path',
+}
+
+const cloudBoardEvent = 'evt_0123456789abcdef01234567'
+
+function cloudBoardResponse({ dorm = 'test', machineDorm = dorm, ageMs = 2_000, ageSeconds = Math.floor(ageMs / 1_000),
+  serverAgeMs = 0, stale = false, syncFailed = false, eventId = cloudBoardEvent } = {}) {
+  const now = Date.now() - serverAgeMs
+  const updatedAt = new Date(now - ageMs).toISOString()
+  return Response.json({
+    board: { dormBuilding: dorm, updatedAt, total: 1, floors: [{ machines: [{ id: 'cloud-only', dormBuilding: machineDorm }] }] },
+    mapping: {}, freshness: { serverNow: new Date(now).toISOString(), updatedAt, ageSeconds, stale, syncFailed },
+  }, { headers: { 'X-Event-ID': eventId, 'Set-Cookie': 'unexpected=upstream' } })
+}
+
+function createBridge(rows, beforeGet = async () => {}, observe = () => {}, cloudFetch) {
   return createPagesHandler({ fetch: async (url, options) => {
+    if (cloudFetch && new URL(url).hostname.endsWith('.tcloudbase.com')) return cloudFetch(url, options)
     assert.equal(String(url), storageEnv.SITE_STORE_URL)
     assert.equal(new Headers(options.headers).get('authorization'), 'Bearer ' + storageEnv.SITE_STORE_SECRET)
     const { op, key, keys, value, prefix } = JSON.parse(options.body)
@@ -37,6 +56,111 @@ function createBridge(rows, beforeGet = async () => {}, observe = () => {}) {
     return Response.json({ protocolVersion: 1, ok: true, result })
   } })
 }
+
+function cloudBoardFixture(cloudFetch) {
+  const now = Date.now()
+  const env = { ...cloudBoardEnv, AUTH_SECRET: 'board-fixture-user-secret-for-real-auth' }
+  const rows = new Map([
+    ['meta:site', { buildings: [{ code: 'test', name: 'Test' }, { code: 'other', name: 'Other' }] }],
+    ['meta:sync', { lastAttemptAt: now }],
+    ['machines:b1', { board: { updatedAt: new Date(now).toISOString(), floors: [{ code: '1F', machines: [
+      { id: 'edge-only', name: 'Edge machine', state: 'idle', dormBuilding: 'test' },
+      { id: 'other-machine', name: 'Other machine', state: 'idle', dormBuilding: 'other' },
+    ] }] } }],
+    ['user:viewer', { id: 'viewer', dormBuilding: 'test' }],
+    ['access:user:viewer', { permissions: { board: { view: true, viewBuildings: ['test'], operate: false, operateBuildings: [] } } }],
+  ])
+  const onRequest = createBridge(rows, undefined, undefined, cloudFetch)
+  return {
+    env,
+    request(path = '/api/machines?dorm=test', options, overrides) {
+      return onRequest({ env: { ...env, ...overrides }, request: new Request('https://site.example' + path, options), waitUntil() {} })
+    },
+  }
+}
+
+test('Pages accepts the fresh scoped CloudBase board and only forwards the configured credential', async () => {
+  const calls = []
+  const { request } = cloudBoardFixture(async (url, options) => {
+    calls.push({ url, options })
+    return cloudBoardResponse()
+  })
+  const response = await request(undefined, { headers: { Origin: 'https://frontend.example', 'X-Fixture-Header': 'ignore' } })
+  assert.equal(response.status, 200)
+  assert.equal(response.headers.get('X-WeShirt-Board-Source'), 'cloudbase')
+  assert.equal(response.headers.get('X-Event-ID'), cloudBoardEvent)
+  assert.equal(response.headers.get('Cache-Control'), 'no-store')
+  assert.equal(response.headers.get('Access-Control-Allow-Origin'), 'https://frontend.example')
+  assert.match(response.headers.get('Vary'), /Authorization/)
+  assert.equal(response.headers.get('Set-Cookie'), null)
+  assert.equal((await response.json()).board.floors[0].machines[0].id, 'cloud-only')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url, cloudBoardEnv.CLOUDBASE_BOARD_READ_URL + '?route=machines&dorm=test')
+  assert.equal(calls[0].options.redirect, 'error')
+  assert.deepEqual(calls[0].options.headers, { Authorization: 'Bearer ' + cloudBoardEnv.CLOUDBASE_BOARD_READ_SECRET })
+})
+
+test('Pages keeps credentialed, unscoped, malformed and non-GET requests on the application', async () => {
+  let reads = 0
+  const { request, env } = cloudBoardFixture(async () => { reads++; return cloudBoardResponse() })
+  const authorization = 'Bearer ' + await issueToken('viewer', env.AUTH_SECRET)
+  const forbidden = await request('/api/machines?dorm=other', { headers: { authorization } })
+  assert.equal(forbidden.status, 403)
+  for (const [path, options] of [
+    ['/api/machines'], ['/api/machines?dorm=test&dorm=other'], ['/api/machines?dorm=test&building=b1'],
+    ['/api/machines?dorm=test&token=invalid'], ['/api/machines?dorm=TEST'], ['/api/occupancy?dorm=test'],
+    ['/api/machines?dorm=test', { method: 'HEAD' }], ['/api/machines?dorm=test', { method: 'POST' }],
+    ['/api/machines?dorm=test', { headers: { 'X-Admin-Token': 'invalid' } }],
+    ['/api/machines?dorm=test', { headers: { Cookie: 'session=fixture' } }],
+  ]) {
+    assert.equal((await request(path, options)).headers.get('X-WeShirt-Board-Source'), null)
+  }
+  assert.equal(reads, 0)
+})
+
+test('Pages falls back for failed, malformed, mismatched or stale CloudBase reads', async () => {
+  const failures = [
+    () => { throw Error('CloudBase unreachable') },
+    () => Response.json({ error: { code: 'board_unavailable' } }, { status: 503 }),
+    () => Response.json({ board: { dormBuilding: 'test' } }, { headers: { 'X-Event-ID': cloudBoardEvent } }),
+    () => cloudBoardResponse({ eventId: 'invalid-event' }),
+    () => cloudBoardResponse({ dorm: 'other' }),
+    () => cloudBoardResponse({ machineDorm: 'other' }),
+    () => cloudBoardResponse({ ageMs: 76_000, ageSeconds: 1 }),
+    () => cloudBoardResponse({ ageMs: 76_000 }),
+    () => cloudBoardResponse({ serverAgeMs: 80_000 }),
+    () => cloudBoardResponse({ stale: true }),
+    () => cloudBoardResponse({ syncFailed: true }),
+  ]
+  const { request } = cloudBoardFixture(async () => failures.shift()())
+  while (failures.length) {
+    const response = await request()
+    assert.equal(response.status, 200)
+    assert.equal(response.headers.get('X-WeShirt-Board-Source'), null)
+    assert.match(response.headers.get('X-Event-ID'), /^evt_[a-f0-9]{24}$/)
+    assert.equal((await response.json()).board.floors[0].machines[0].id, 'edge-only')
+  }
+})
+
+test('Pages never contacts a misconfigured board gateway and caps stalled CloudBase reads', async () => {
+  let transportSignal
+  const { request } = cloudBoardFixture(async (_url, { signal }) => {
+    transportSignal = signal
+    return new Promise(() => {})
+  })
+  for (const url of ['', 'https://example-env.ap-test.app.tcloudbase.com.evil.example/read-board',
+    'https://example-env.ap-test.app.tcloudbase.com/read-board?token=fixture',
+    'https://user:pass@example-env.ap-test.app.tcloudbase.com/read-board',
+    'http://example-env.ap-test.app.tcloudbase.com/read-board']) {
+    const result = await request(undefined, undefined, { CLOUDBASE_BOARD_READ_URL: url })
+    assert.equal(result.headers.get('X-WeShirt-Board-Source'), null)
+  }
+  assert.equal(transportSignal, undefined)
+  const response = await request()
+  assert.equal(transportSignal.aborted, true)
+  assert.equal(response.status, 200)
+  assert.equal(response.headers.get('X-WeShirt-Board-Source'), null)
+})
 
 test('occupancy reads the current site and board in one call and batches only owners in the requested building', async () => {
   const env = { ...storageEnv, AUTH_SECRET: 'occupancy-fixture-secret-at-least-32' }

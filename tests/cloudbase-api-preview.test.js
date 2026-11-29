@@ -78,6 +78,17 @@ test('machine preview projects the requested dorm with no sync or calibration wr
   assert.ok(calls.every(({ name }) => ['weshirt_site_store_get', 'weshirt_site_store_get_many', 'weshirt_mobile_atomic_get'].includes(name)))
 })
 
+test('production board mode disables all other preview routes and requires its service credential', async () => {
+  const { handler, calls } = fixture({ WESHIRT_BOARD_ONLY: 'true', WESHIRT_PREVIEW_PUBLIC_HEALTH: 'true' })
+  for (const route of ['health', 'site', 'channels', 'messages']) {
+    assert.equal((await handler(get({ route }))).statusCode, 404)
+  }
+  const query = { route: 'machines', dorm: 'test' }
+  assert.equal((await handler(get(query, { headers: {} }))).statusCode, 401)
+  assert.deepEqual(calls, [])
+  assert.equal((await handler(get(query))).statusCode, 200)
+})
+
 test('preview uses the public projection and strips caller credentials at the app boundary', async () => {
   const { handler, calls } = fixture()
   const site = await handler(get({ route: 'site' }, { headers: { ...headers, 'X-Admin-Token': 'admin', Cookie: 'secret=private' } }))
