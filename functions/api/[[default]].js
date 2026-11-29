@@ -10,7 +10,7 @@ const CLOUD_GATEWAY_HOSTNAME = /^(?:[a-z0-9-]+\.[a-z0-9-]+\.app|[a-z0-9-]+\.serv
 
 function boardReadTarget(request, env) {
   if (!env.CLOUDBASE_BOARD_READ_URL || !/^[a-zA-Z0-9_-]{32,128}$/.test(env.CLOUDBASE_BOARD_READ_SECRET || '')) return null
-  if (request.method !== 'GET' || ['authorization', 'x-admin-token', 'cookie'].some(name => request.headers.get(name) !== null)) return null
+  if (request.method !== 'GET' || ['authorization', 'x-admin-token', 'cookie'].some(name => Boolean(request.headers.get(name)))) return null
   if (env.CLOUDBASE_BOARD_READ_TEST_TOKEN && request.headers.get('x-weshirt-board-test') !== env.CLOUDBASE_BOARD_READ_TEST_TOKEN) return null
   const url = new URL(request.url)
   if (url.pathname !== '/api/machines') return null
