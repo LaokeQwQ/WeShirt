@@ -82,6 +82,7 @@ async function boot() {
   app.use(router)
   app.use(Vant)
   initTelemetry({ router, getDorm: () => useDormStore().code, app })
+  useDormStore().loadSite()
   app.mount('#app')
   if ('serviceWorker' in navigator && window.isSecureContext) {
     const register=()=>navigator.serviceWorker.register('/sw.js',{updateViaCache:'none'}).catch(()=>{})
@@ -99,8 +100,6 @@ async function boot() {
   // 启动时恢复登录态：先用本地 token 拉 /me，没有就用设备密钥续用。
   // 身份只能来自钉钉登录，所以「续不上」是正常情况（新设备/退出登录），
   // 不做任何自动注册，交给路由守卫引导到登录页。
-  useDormStore().loadSite()
-
   // token 与 store 对齐：api.js 模块里缓存了 token，store 从 localStorage 读，
   // 两者必须在启动时同步一次，否则首次请求会漏带 Authorization。
   const maybeOpenDingLogin = async () => {

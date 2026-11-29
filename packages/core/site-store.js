@@ -18,15 +18,15 @@ const uploadId = value => typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]
 const hash = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
 const size = value => encoder.encode(value).byteLength
 
-export function siteStoreUnavailable() {
-  return Object.assign(new Error('CloudBase site storage unavailable'), { code: 'site_store_unavailable' })
+export function siteStoreUnavailable(reason) {
+  return Object.assign(new Error('CloudBase site storage unavailable'), { code: 'site_store_unavailable', ...(reason ? { siteStoreFailure: reason } : {}) })
 }
 
 function validateRecord(key, value) {
   // Authorization must fail closed if a legacy record is malformed.
   if (key === 'meta:siteAdmins' && !Array.isArray(value) ||
     key.startsWith('access:user:') && (!isObject(value) || !isObject(value.permissions)) ||
-    key.startsWith('user:') && !isObject(value)) throw siteStoreUnavailable()
+    key.startsWith('user:') && !isObject(value)) throw siteStoreUnavailable('record_shape')
   return value
 }
 
@@ -100,19 +100,20 @@ export function createRemoteSiteStore({ url, secret, fetch: fetcher = globalThis
             method: 'POST', redirect: 'error', signal: controller.signal, body,
             headers: { 'content-type': 'application/json', authorization: 'Bearer ' + secret },
           })
-        } catch { transient = true; throw siteStoreUnavailable() }
+        } catch { transient = true; throw siteStoreUnavailable(controller.signal.aborted ? 'timeout' : 'network') }
         if (!response.ok) {
-          transient = [408, 429, 500, 502, 503, 504].includes(response.status)
-          await response.body?.cancel().catch(() => {})
-          throw siteStoreUnavailable()
+          transient = [408, 429, 500, 502, 503, 504, 545].includes(response.status)
+          try { await response.body?.cancel() } catch { /* The status still describes the failed read. */ }
+          throw siteStoreUnavailable('http_' + response.status)
         }
         let bytes
         try { bytes = await readStreamBytes(response.body, maxBodyBytes) }
-        catch { transient = true; throw siteStoreUnavailable() }
-        if (!bytes) throw siteStoreUnavailable()
-        return unwrap(JSON.parse(decoder.decode(bytes)))
-      } catch {
-        if (!read || attempt !== 0 || !transient || Date.now() + 100 >= deadline) throw siteStoreUnavailable()
+        catch { transient = true; throw siteStoreUnavailable(controller.signal.aborted ? 'timeout' : 'body_read') }
+        if (!bytes) throw siteStoreUnavailable('body_limit')
+        try { return unwrap(JSON.parse(decoder.decode(bytes))) }
+        catch { transient = true; throw siteStoreUnavailable('response_shape') }
+      } catch (error) {
+        if (!read || attempt !== 0 || !transient || Date.now() + 100 >= deadline) throw error
       } finally { clearTimeout(timer) }
       await new Promise(resolve => setTimeout(resolve, 100))
     }

@@ -1,6 +1,6 @@
 <template>
   <article class="machine-card" :class="'is-' + status.cls">
-    <button class="mc-open" type="button" @click="open = true" :aria-label="`查看${machine.displayName || machine.remarkName || machine.name || '机器'}详情，${status.text}，${detail}`">
+    <button class="mc-open" type="button" :disabled="machine.layoutOnly" @click="open = true" :aria-label="`查看${machine.displayName || machine.remarkName || machine.name || '机器'}详情，${status.text}，${detail}`">
       <span class="mc-meta">
         <span>{{ machine.kind === 'dryer' ? '烘干机' : '洗衣机' }}</span>
         <span v-if="slot" class="mc-slot">{{ slot }}</span>
@@ -12,7 +12,7 @@
         <span v-if="machine.state !== 'idle' || machine.registrationPending || machine.suspectedUncollected" class="mc-time">{{ detail }}</span>
       </span>
     </button>
-    <button class="mc-favorite" type="button" :aria-label="`${favorite ? '取消收藏' : '收藏'}${machine.displayName || machine.name || '机器'}`" :aria-pressed="favorite" :disabled="favoriteSaving || !userStore.ready" @click="toggleFavorite"><van-icon :name="favorite ? 'star' : 'star-o'" aria-hidden="true" /></button>
+    <button class="mc-favorite" type="button" :aria-label="`${favorite ? '取消收藏' : '收藏'}${machine.displayName || machine.name || '机器'}`" :aria-pressed="favorite" :disabled="machine.layoutOnly || favoriteSaving || !userStore.ready" @click="toggleFavorite"><van-icon :name="favorite ? 'star' : 'star-o'" aria-hidden="true" /></button>
   </article>
   <van-popup v-model:show="open" position="bottom" round closeable><section class="machine-detail"><h2><span v-if="slot" class="mc-slot">{{ slot }}</span>{{ machine.displayName || machine.remarkName || machine.name }}</h2><p v-if="machine.originalName && machine.originalName !== (machine.displayName || machine.remarkName || machine.name)" class="mc-original">原名：{{ machine.originalName }}</p><p :class="'state-' + status.cls">{{ status.text }} · {{ detail }}</p><p v-if="machine.suspectedUncollected" class="text-dim">根据登记时间推测，衣物是否仍在桶内请到现场确认。</p><CareRecord :record="care" /><van-button block type="primary" :disabled="!userStore.ready || ['faulty','unknown'].includes(machine.state)" @click="register">{{ machine.state === 'idle' ? '开始使用并登记' : '登记这台机器的洗衣' }}</van-button><van-button block plain :loading="favoriteSaving" :disabled="!userStore.ready" @click="toggleFavorite">{{favorite?'取消收藏':'收藏为常用机器'}}</van-button><p v-if="!userStore.ready" class="text-dim">账号恢复后即可登记、收藏和排队。</p><QueuePanel v-if="userStore.ready" :machine="machine" :dorm="dorm.code" /><SocialInbox v-if="userStore.ready && occupantId" :to-user-id="occupantId" :machine-id="String(machine.id)" /><van-button block plain @click="$router.push({path:'/board',query:{channel:dorm.code,machine:machine.id}})">查看这台机器的留言</van-button><MachineFeedback v-if="userStore.ready" :machine-id="String(machine.id)" :name="machine.displayName || machine.remarkName || machine.name" /></section></van-popup>
 </template>
@@ -36,6 +36,7 @@ const dorm = useDormStore()
 const open = ref(false)
 const occupantId = ref('')
 const care = ref(null)
+watch(() => props.machine.layoutOnly, layoutOnly => { if (layoutOnly) open.value = false })
 const status = computed(() => props.machine.availabilityLabel ? { cls:'occupied',text:props.machine.availabilityLabel } : props.machine.suspectedUncollected ? { cls:'occupied',text:'疑似未取' } : ({idle:{cls:'idle',text:'空闲'},occupied:{cls:'occupied',text:'运行中'},abnormal:{cls:'occupied',text:'状态待复核'},faulty:{cls:'faulty',text:'故障已确认'},unknown:{cls:'unknown',text:'状态未知'}}[props.machine.state] || {cls:'unknown',text:'状态未知'}))
 const detail = computed(() => { const m = props.machine; if (m.registrationPending) return '登记推测占用，请现场确认机器是否启动'; if (m.suspectedUncollected) return '请确认桶内衣物'; if (m.state === 'idle') return '现在可用'; if (m.state === 'faulty') return '暂不可使用'; if (m.state === 'occupied') return m.leftMin > 0 ? `${m.estimated ? '估算' : '预计'}剩余 ${m.leftMin} 分钟` : (m.leftMin === 0 ? '即将完成' : '结束时间待确认'); return '请以现场状态为准' })
 watch(open, async (value) => { occupantId.value = ''; care.value = null; if (!value) return; try { const d = await api('/api/occupancy?machineId=' + encodeURIComponent(props.machine.id), {auth:'optional',silent:true}); if (open.value) { const occupant = d.occupancy?.[props.machine.id]; occupantId.value = occupant?.userId || ''; care.value = occupant?.care || null } } catch {} })
@@ -69,6 +70,7 @@ function register() { if(!userStore.ready)return;open.value = false; router.push
   text-align: left;
 }
 .mc-open:focus-visible, .mc-favorite:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+.mc-open:disabled { cursor: default; }
 .mc-meta {
   display: flex;
   align-items: center;

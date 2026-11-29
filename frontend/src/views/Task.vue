@@ -10,7 +10,7 @@
       <div class="form-heading"><h2>新增登记</h2><span>提醒时间以机器状态为准</span></div>
       <div class="field-label">选择机器</div>
       <van-cell :title="selectedName || (machines.length ? '选台机器' : '暂无可选机器')" is-link @click="openMachinePicker" />
-      <div v-if="machineError" class="form-tip">机器数据加载失败，<button @click="loadMachines(true)">重试</button></div>
+      <div v-if="board?.freshness?.layoutOnly || machineError" class="form-tip">暂时无法确认机器状态，<button @click="loadMachines(true)">重试</button></div>
       <p v-if="selectedMachine?.availabilityLabel" class="form-tip">{{ selectedMachine.availabilityLabel }}</p>
       <p v-else-if="['occupied','abnormal'].includes(selectedMachine?.state)" class="form-tip">运行中，程序未提供；登记提醒不会改变机器远端状态。</p>
 
@@ -128,7 +128,7 @@ const tasksLoaded = ref(Boolean(initialTasks))
 const showingTaskSnapshot = ref(Boolean(initialTasks))
 const pickups = ref([])
 const board = ref(null)
-const machines = computed(() => filterDormFloors(board.value, dorm.code, dorm.buildings).flatMap((f) => (f.machines || []).map((m) => ({ ...m, floorCode: m.floorCode || f.code }))))
+const machines = computed(() => board.value?.freshness?.layoutOnly ? [] : filterDormFloors(board.value, dorm.code, dorm.buildings).flatMap((f) => (f.machines || []).map((m) => ({ ...m, floorCode: m.floorCode || f.code }))))
 const machineError = ref('')
 const taskError = ref('')
 const selected = ref('')

@@ -7,17 +7,18 @@
 
     <!-- 空闲数醒目展示 -->
     <div class="d-idle">
-      <div class="d-idle-num">{{ board?.idle ?? '-' }}</div>
+      <div class="d-idle-num">{{ liveBoard?.idle ?? '-' }}</div>
       <div class="d-idle-label">台空闲</div>
     </div>
 
     <div class="d-summary">
-      <span class="state-idle">空闲 {{ board?.idle ?? 0 }}</span>
-      <span class="state-occupied">占用 {{ board?.occupied ?? 0 }}</span>
-      <span class="state-faulty">故障 {{ board?.faulty ?? 0 }}</span>
+      <span class="state-idle">空闲 {{ liveBoard?.idle ?? '-' }}</span>
+      <span class="state-occupied">占用 {{ liveBoard?.occupied ?? '-' }}</span>
+      <span class="state-faulty">故障 {{ liveBoard?.faulty ?? '-' }}</span>
     </div>
 
     <div v-if="error" class="d-status">{{ sourceBoard ? '刷新失败，暂时显示上次数据' : '暂时无法读取机器数据' }} <button @click="load(true)">重试</button></div>
+    <div v-else-if="sourceBoard?.freshness?.layoutOnly" class="d-status">暂时无法确认机器状态，当前仅显示机位 <button @click="load(true)">重新检查</button></div>
     <div v-else-if="sourceBoard?.freshness?.syncFailed" class="d-status">最近一次同步未成功，显示上次有效数据 <button @click="load(true)">重新检查</button></div>
     <div v-else-if="staleMinutes >= 3" class="d-status">数据已 {{ staleMinutes }} 分钟未更新，请以现场为准</div>
     <div v-else-if="sourceBoard && !floors.length" class="d-status">这栋楼暂无机器数据</div>
@@ -61,6 +62,7 @@ const board = computed(() => {
   const all = floors.value.flatMap((f) => f.machines || [])
   return { total: all.length, idle: all.filter((m) => m.state === 'idle').length, occupied: all.filter((m) => ['occupied', 'abnormal'].includes(m.state)).length, faulty: all.filter((m) => m.state === 'faulty').length }
 })
+const liveBoard = computed(() => sourceBoard.value?.freshness?.layoutOnly ? null : board.value)
 const clock = ref('')
 let clockTimer
 // 状态 -> 颜色类
