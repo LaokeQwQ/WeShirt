@@ -811,13 +811,13 @@ function buildDrumInterior(group, facing, doorR, isDryer) {
   // 桶底（门腔的"后壁"，深色金属圆盘；材质逐机克隆，空闲提亮才互不影响）
   const base = new THREE.Mesh(isDryer ? GEO.drumBaseDryer : GEO.drumBase, DRUM_MATS.base.clone())
   base.rotation.z = Math.PI / 2
-  base.position.x = facing * 0.02
+  base.position.x = -facing * 0.17
   drum.add(base)
 
   // 内壁高光细环
   const lip = new THREE.Mesh(isDryer ? GEO.drumLipDryer : GEO.drumLip, DRUM_MATS.lip)
   lip.rotation.y = Math.PI / 2
-  lip.position.x = facing * 0.026
+  lip.position.x = -facing * 0.161
   drum.add(lip)
 
   // 后壁和筒壁都贴穿孔不锈钢，三条提衣筋沿筒深方向凸起
@@ -825,7 +825,7 @@ function buildDrumInterior(group, facing, doorR, isDryer) {
   base.material.map = perf
   base.material.color.set(0xffffff)
   const shell = new THREE.Mesh(
-    new THREE.CylinderGeometry(doorR * 0.9, doorR * 0.9, 0.07, 32, 1, true),
+    new THREE.CylinderGeometry(doorR * 0.9, doorR * 0.9, 0.23, 32, 1, true),
     new THREE.MeshStandardMaterial({
       map: perf,
       color: 0xffffff,
@@ -835,22 +835,22 @@ function buildDrumInterior(group, facing, doorR, isDryer) {
     })
   )
   shell.rotation.z = Math.PI / 2
-  shell.position.x = facing * 0.01
+  shell.position.x = -facing * 0.055
   drum.add(shell)
   const lifterMat = new THREE.MeshStandardMaterial({ color: 0xd5dee6, roughness: 0.35, metalness: 0.75 })
   for (let i = 0; i < 3; i++) {
     const a = (i / 3) * Math.PI * 2 + 0.4
-    const lifter = new THREE.Mesh(new THREE.BoxGeometry(0.062, 0.016, 0.03), lifterMat)
-    lifter.position.set(facing * 0.012, Math.sin(a) * doorR * 0.78, Math.cos(a) * doorR * 0.78)
-    lifter.rotation.x = a
+    const lifter = new THREE.Mesh(new THREE.BoxGeometry(0.19, 0.026, 0.035), lifterMat)
+    lifter.position.set(-facing * 0.055, Math.sin(a) * doorR * 0.78, Math.cos(a) * doorR * 0.78)
+    lifter.rotation.x = -a
     drum.add(lifter)
   }
 
   // 低几何的衣服/裤子保持正面可辨识，整堆衣物只需一次绘制。
   garmentAssets ||= createGarmentAssets()
   const clothGroup = new THREE.Group()
-  clothGroup.add(makeGarmentPile(garmentAssets, doorR * .74, facing))
-  clothGroup.position.set(facing * .035, -doorR * .06, 0)
+  clothGroup.add(makeGarmentPile(garmentAssets, doorR * .62, facing))
+  clothGroup.position.set(-facing * .07, -doorR * .06, 0)
   clothGroup.visible = false
   drum.add(clothGroup)
 
@@ -862,7 +862,7 @@ function buildDrumInterior(group, facing, doorR, isDryer) {
     waterGroup = new THREE.Group()
     const waterPivot = new THREE.Group()
     waterPivot.rotation.z = -facing * 0.42 // 靠玻璃一侧下沉
-    waterPivot.position.set(facing * 0.028, -doorR * 0.24, 0)
+    waterPivot.position.set(-facing * 0.042, -doorR * 0.24, 0)
     water = makeWaterSurface()
     water.scale.x = 0.22 // 圆盘已转到水平，x 是桶深方向：0.17*0.22≈±0.037
     waterPivot.add(water)
@@ -871,7 +871,7 @@ function buildDrumInterior(group, facing, doorR, isDryer) {
     // 水位弦面：竖直贴在桶腔前段，部分衣物"泡"在水里
     const waterFront = new THREE.Mesh(GEO.waterFront, WATER_FRONT_MAT)
     waterFront.rotation.y = (facing * Math.PI) / 2 // ShapeGeometry 面向 ±x（朝玻璃）
-    waterFront.position.x = facing * 0.045
+    waterFront.position.x = -facing * 0.005
     waterGroup.add(waterFront)
     waterGroup.visible = false
     drum.add(waterGroup)
@@ -907,7 +907,20 @@ function buildMachine(slot) {
     roughness: isDryer ? 0.5 : 0.72,
     metalness: isDryer ? 0.38 : 0.18
   })
-  const body = new THREE.Mesh(new THREE.BoxGeometry(0.62, bodyH, 0.66), bodyMat)
+  const doorR = isDryer ? 0.23 : 0.205
+  const outline = new THREE.Shape()
+  outline.moveTo(-0.33, -bodyH / 2)
+  outline.lineTo(0.33, -bodyH / 2)
+  outline.lineTo(0.33, bodyH / 2)
+  outline.lineTo(-0.33, bodyH / 2)
+  outline.closePath()
+  const opening = new THREE.Path()
+  opening.absarc(0, 0.53 - bodyH / 2, doorR, 0, Math.PI * 2, true)
+  outline.holes.push(opening)
+  const cabinet = new THREE.ExtrudeGeometry(outline, { depth: 0.62, bevelEnabled: false, curveSegments: 20 })
+  cabinet.translate(0, 0, -0.31)
+  cabinet.rotateY(Math.PI / 2)
+  const body = new THREE.Mesh(cabinet, bodyMat)
   body.position.y = bodyH / 2
   body.castShadow = true
   body.receiveShadow = true
@@ -943,8 +956,6 @@ function buildMachine(slot) {
   group.add(panel)
 
   // 舱门：真实门腔结构 —— 门圈（凸出的门框壳）+ 透明玻璃 + 内部桶底/衣物/水面
-  const doorR = isDryer ? 0.23 : 0.205
-
   // 门圈：从机身正面凸出的短圆筒（不锈钢筒壁，隔着玻璃看到的是银色而不是黑洞）
   const bootMat = new THREE.MeshStandardMaterial({
     color: 0xc5ced6,
@@ -2739,7 +2750,7 @@ function onPointerUp(e) {
   pointerHits.length = 0
   const hits = pointerRay.intersectObjects(clickTargets, false, pointerHits)
   if (!hits.length) {
-    clearSelection() // 点空处收起面板
+    if (selected.value || facility.value) clearSelection() // 浏览全景时保留当前观察角度
     return
   }
   const hit = hits[0].object
@@ -2775,7 +2786,8 @@ function onPointerUp(e) {
 
   // 使用须知：相机对准 4 号和 5 号中间那两块牌子
   if (hit.userData.notice) {
-    facility.value = null
+    selected.value = null
+    facility.value = hit.userData.notice
     cameraGoal = {
       pos: new THREE.Vector3(-0.85, 1.5, 0.58),
       target: new THREE.Vector3(-2.0, 1.55, 0.58)
@@ -2792,12 +2804,15 @@ function onPointerUp(e) {
 
 // 选中某台机器并飞相机（?focus=N 可直接触发，回归截图用）
 function focusMachine(m) {
+  const changedMachine = selected.value?.no !== m.no
   roomTrack('room_interaction', { action: 'select', kind: m.kind || 'washer' })
   facility.value = null
   selected.value = { no: m.no, kind: m.kind || 'washer', ...m.data }
   // 换机器就重置登记方式：有剩余时间默认「跟着机器」
-  resetRegisterMode()
-  panelTab.value = 'register'
+  if (changedMachine) {
+    resetRegisterMode()
+    panelTab.value = 'register'
+  }
   const facing = m.slotFacing
   cameraGoal = {
     pos: new THREE.Vector3(m.group.position.x + facing * 1.55, 0.95, m.group.position.z + 0.12),
@@ -2816,9 +2831,11 @@ function switchMachine(dir) {
   if (!selected.value) return
   const idx = NAV_ORDER.indexOf(selected.value.no)
   if (idx < 0) return
-  const next = NAV_ORDER[(idx + dir + NAV_ORDER.length) % NAV_ORDER.length]
-  const m = machines.find((x) => x.no === next)
-  if (m?.data) focusMachine(m)
+  for (let step = 1; step < NAV_ORDER.length; step++) {
+    const next = NAV_ORDER[(idx + dir * step + NAV_ORDER.length) % NAV_ORDER.length]
+    const machine = machines.find((item) => item.no === next)
+    if (machine?.data) { focusMachine(machine); return }
+  }
 }
 
 function selectSlot(no) {
@@ -2845,6 +2862,8 @@ function onStageKeydown(event) {
 function clearSelection() {
   selected.value = null
   facility.value = null
+  stageRef.value?.focus({ preventScroll: true })
+  if (reducedMotion) { resetCamera(); return }
   // 收起面板时相机飞回默认全景
   if (camera && controls) {
     const cam = defaultCam()
@@ -2881,7 +2900,7 @@ function applyDrumVisual(m) {
   // 占用时桶内有水面（异常占用也算里面有衣服）
   if (m.waterGroup) m.waterGroup.visible = state === 'occupied' || state === 'abnormal'
   // 空桶时桶底略亮（"空的、能用"）
-  const baseColor = state === 'idle' ? 0x243040 : 0x161e28
+  const baseColor = state === 'idle' ? 0xf0f2f4 : 0xc0c8d0
   if (m.drumBase?.material?.color) m.drumBase.material.color.setHex(baseColor)
   // 顶部状态灯带同步颜色
   const hex = STATE_HEX[state] || STATE_HEX.unknown
