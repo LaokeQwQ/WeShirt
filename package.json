@@ -13,6 +13,7 @@
     "dev:server": "node --env-file-if-exists=.env --watch server/index.js",
     "build": "vite build",
     "build:cloudbase": "node tools/cloudbase-fn/build-ingest.mjs",
+    "build:cloudbase-run": "vite build && node tools/cloudbase-run/build.mjs",
     "build:channel-gateway": "node tools/cloudbase-fn/build-channel-gateway.mjs",
     "build:mobile-store": "node tools/cloudbase-fn/build-mobile-store.mjs",
     "build:site-store": "node tools/cloudbase-fn/build-mobile-store.mjs weshirt-site-store",
