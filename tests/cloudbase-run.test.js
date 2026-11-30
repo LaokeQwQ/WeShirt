@@ -6,9 +6,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { test } from 'node:test'
+import { gzipSync } from 'node:zlib'
 import { issueToken, verifyTicket } from '../packages/core/auth.js'
 import { serveCloudBaseRun } from '../tools/cloudbase-run/service.mjs'
 import { cloudBaseStorage } from '../tools/cloudbase-run/storage.mjs'
+import { cloudBaseRuntimeEnv } from '../tools/cloudbase-run/runtime-env.mjs'
 
 const origin = 'https://laundry.example.invalid'
 const authSecret = 'synthetic-run-test-signing-secret'
@@ -24,6 +26,32 @@ const bridgeEnvironment = {
   MOBILE_ATOMIC_STORE_SECRET: 'fixture_mobile_only_token_for_local_tests',
 }
 const envelope = result => ({ protocolVersion: 1, ok: true, result })
+
+const packed = value => gzipSync(JSON.stringify(value)).toString('base64url')
+const packedKey = 'WESHIRT_RUNTIME_CONFIG_GZIP'
+
+test('compressed Run environment preserves JSON, Unicode and independently supplied platform settings', () => {
+  const opaqueJson = JSON.stringify({ private_key: 'fixture\nsecond line\n' })
+  const unpacked = {
+    AUTH_SECRET: authSecret, BUILDING_NAME: '校区测试', FCM_SERVICE_ACCOUNT_JSON: opaqueJson, WESHIRT_PUBLIC_ORIGIN: origin,
+    ...bridgeEnvironment,
+  }
+  const platform = { PORT: '9000', BUILDING_NAME: '校区测试', [packedKey]: packed(unpacked) }
+  assert.deepEqual(cloudBaseRuntimeEnv(platform), { PORT: '9000', ...unpacked })
+  assert.ok(platform[packedKey])
+  assert.equal(cloudBaseRuntimeEnv(unpacked), unpacked)
+})
+
+test('compressed Run environment fails closed on conflicts and malformed or oversized input', () => {
+  const invalid = [undefined, '', 'not_gzip', packed({ AUTH_SECRET: 'different' }) + '=', 'a'.repeat(8193), packed([]),
+    packed({}), packed({ APP_COUNT: 1 }), packed({ [packedKey]: 'nested' }), packed({ APP_SETTING: 'foo\0bar' }),
+    packed({ APP_SETTING: 'a'.repeat(32768) }), packed({ invalid_name: 'fixture' }), packed({ constructor: 'fixture' }),
+    packed(Object.fromEntries(Array.from({ length: 129 }, (_, i) => ['VAR_' + i, 'fixture']))),
+    gzipSync(Buffer.from([0xff])).toString('base64url'),
+  ]
+  for (const encoded of invalid) assert.throws(() => cloudBaseRuntimeEnv({ [packedKey]: encoded }), /runtime environment/)
+  assert.throws(() => cloudBaseRuntimeEnv({ AUTH_SECRET: authSecret, [packedKey]: packed({ AUTH_SECRET: 'different' }) }), /conflicts/)
+})
 
 async function fixture(t, options = {}) {
   const staticRoot = await mkdtemp(join(tmpdir(), 'weshirt-run-'))
