@@ -1,0 +1,9 @@
+{
+  "name": "weshirt-run",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "engines": { "node": "^22.18.0 || >=24.11.0" },
+  "scripts": { "start": "node index.cjs" },
+  "dependencies": { "@cloudbase/node-sdk": "3.18.7" }
+}
