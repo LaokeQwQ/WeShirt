@@ -6,10 +6,8 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { Hono } from 'hono'
 import { serve } from '@hono/node-server'
 import { serveStatic } from '@hono/node-server/serve-static'
-import { createCloudBasePostgresAtomicStore } from '../../packages/core/mobile-store-postgres.js'
-import { createCloudBasePostgresSiteStore } from '../../packages/core/site-store.js'
 import { createApp } from '../../server/app.js'
-import { readOnlyDatabase } from '../cloudbase-fn/weshirt-api-preview/handler.mjs'
+import { cloudBaseStorage } from './storage.mjs'
 
 function publicOrigin(value) {
   let url
@@ -128,7 +126,7 @@ function createBackgroundWork(onError) {
 }
 
 export function createCloudBaseRun({
-  env = {}, rdb, staticRoot, nextSmokeChunk = signal => delay(200, undefined, { signal }),
+  env = {}, rdb, staticRoot, storageFetch, nextSmokeChunk = signal => delay(200, undefined, { signal }),
   onError = category => console.warn('[weshirt-run]', category),
 } = {}) {
   const origin = publicOrigin(env.WESHIRT_PUBLIC_ORIGIN)
@@ -137,14 +135,12 @@ export function createCloudBaseRun({
   if (staging && !/^[A-Za-z0-9_-]{32,128}$/.test(env.WESHIRT_STAGING_SECRET || '')) throw new Error('WESHIRT_STAGING_SECRET is invalid')
   if (!staging && (typeof env.AUTH_SECRET !== 'string' || env.AUTH_SECRET.trim().length < 16)) throw new Error('AUTH_SECRET is missing or too short')
   if (!staticRoot || !existsSync(join(staticRoot, 'index.html'))) throw new Error('Frontend output is required')
-  if (typeof rdb?.rpc !== 'function') throw new Error('CloudBase PostgreSQL RPC is required')
-
-  const database = staging ? readOnlyDatabase(rdb) : rdb
+  const { store, atomicStore } = cloudBaseStorage({ env, rdb, staging, fetch: storageFetch })
   const stagingSecret = staging ? Buffer.from('Bearer ' + env.WESHIRT_STAGING_SECRET) : null
   const { waitUntil, drain } = createBackgroundWork(onError)
   const app = createApp({
-    store: createCloudBasePostgresSiteStore(database),
-    mobile: { atomicStore: createCloudBasePostgresAtomicStore(database) },
+    store,
+    mobile: { atomicStore },
     env: {
       ...(staging ? { BUILDING_ID: env.BUILDING_ID, HAIER_MODE: env.HAIER_MODE } : env),
       ASSISTANT_RESOLVE_HOST: hostname => lookup(hostname, { all: true }),

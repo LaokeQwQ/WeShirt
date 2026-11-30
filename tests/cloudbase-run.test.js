@@ -8,6 +8,7 @@ import { Readable } from 'node:stream'
 import { test } from 'node:test'
 import { issueToken, verifyTicket } from '../packages/core/auth.js'
 import { serveCloudBaseRun } from '../tools/cloudbase-run/service.mjs'
+import { cloudBaseStorage } from '../tools/cloudbase-run/storage.mjs'
 
 const origin = 'https://laundry.example.invalid'
 const authSecret = 'synthetic-run-test-signing-secret'
@@ -15,6 +16,14 @@ const stagingSecret = 'synthetic_run_test_staging_token'
 const gatewayHost = 'fixture-gateway.example.invalid'
 const apk = 'WeShirt-v9-build99.apk'
 const fixtureSite = { name: 'Fixture site', schoolId: 'private-fixture-school' }
+const bridgeEnvironment = {
+  WESHIRT_STORAGE_MODE: 'cloudbase-bridge',
+  SITE_STORE_URL: 'https://fixture.ap-shanghai.app.tcloudbase.com/site-store',
+  SITE_STORE_SECRET: 'fixture_site_only_token_for_local_tests',
+  MOBILE_ATOMIC_STORE_URL: 'https://fixture.ap-shanghai.app.tcloudbase.com/mobile-store',
+  MOBILE_ATOMIC_STORE_SECRET: 'fixture_mobile_only_token_for_local_tests',
+}
+const envelope = result => ({ protocolVersion: 1, ok: true, result })
 
 async function fixture(t, options = {}) {
   const staticRoot = await mkdtemp(join(tmpdir(), 'weshirt-run-'))
@@ -200,4 +209,99 @@ test('absolute request targets with an unrecognized origin are rejected before r
   response.resume()
   assert.equal(response.statusCode, 421)
   assert.equal(calls.length, 0)
+})
+
+test('bridge staging preserves host checks, protects queue scope and confines upstream credentials', async t => {
+  const sent = []
+  const { request } = await fixture(t, {
+    env: { ...bridgeEnvironment, WESHIRT_STAGING_SECRET: stagingSecret },
+    async storageFetch(url, init) {
+      sent.push([url, init])
+      const body = JSON.parse(init.body)
+      if (body.op === 'get') {
+        return Response.json(envelope(body.key === 'meta:site' ? { found: true, value: fixtureSite } : { found: false }))
+      }
+      assert.equal(body.op, 'get_many')
+      return Response.json(envelope(body.keys.map(() => ({ found: false }))))
+    },
+  })
+  const headers = { authorization: 'Bearer ' + stagingSecret, 'x-forwarded-host': 'bad.example.invalid', cookie: 'ignored=private' }
+  assert.equal((await request('/api/site', { headers: { ...headers, host: 'bad.example.invalid' } })).status, 421)
+  assert.equal((await request('/api/site')).status, 401)
+  assert.equal((await request('/api/queue?dorm=guiyuan&machineId=fixture', { headers })).status, 404)
+  assert.equal(sent.length, 0)
+
+  const site = await request('/api/site', { headers })
+  assert.equal(site.status, 200)
+  const body = await site.json()
+  assert.equal(body.name, fixtureSite.name)
+  assert.equal(body.schoolId, undefined)
+  const queue = await request('/api/queue?dorm=guiyuan', { headers })
+  assert.equal(queue.status, 200)
+  assert.deepEqual((await queue.json()).queue, [])
+  for (const [url, init] of sent) {
+    assert.equal(url, bridgeEnvironment.SITE_STORE_URL)
+    assert.equal(init.method, 'POST')
+    assert.equal(init.redirect, 'error')
+    assert.deepEqual(init.headers, {
+      authorization: 'Bearer ' + bridgeEnvironment.SITE_STORE_SECRET,
+      'content-type': 'application/json',
+    })
+    assert.doesNotMatch(init.body, /ignored|private|Bearer/)
+  }
+})
+
+test('bridge staging stores refuse all mutations before contacting either gateway', async () => {
+  let calls = 0
+  const { store, atomicStore } = cloudBaseStorage({ env: bridgeEnvironment, staging: true, async fetch() {
+    calls++
+    return Response.json(envelope(null))
+  } })
+  await assert.rejects(store.put('meta:site', { name: 'Changed' }), { code: 'site_store_unavailable' })
+  await assert.rejects(store.del('meta:site'), { code: 'site_store_unavailable' })
+  await assert.rejects(atomicStore.compareAndSet('mobile:session:fixture', null, { value: true }, { expiresAt: Date.now() + 10000 }), { message: 'mobile_store_unavailable' })
+  assert.equal(calls, 0)
+})
+
+test('production bridge passes reads and writes to the matching CloudBase store only', async () => {
+  const calls = []
+  const { store, atomicStore } = cloudBaseStorage({ env: bridgeEnvironment, staging: false, async fetch(url, init) {
+    calls.push([url, init.headers.authorization, JSON.parse(init.body).op])
+    return Response.json(envelope(init.body.includes('compareAndSet') || init.body.includes('"put"') ? true : null))
+  }, rdb: { rpc() { throw new Error('must not fall back to direct') } } })
+  await store.put('meta:site', { name: 'Updated' })
+  assert.equal(await atomicStore.get('mobile:session:fixture'), null)
+  assert.equal(await atomicStore.compareAndSet('mobile:session:fixture', null, { value: true }, { expiresAt: Date.now() + 10000 }), true)
+  assert.deepEqual(calls, [
+    [bridgeEnvironment.SITE_STORE_URL, 'Bearer ' + bridgeEnvironment.SITE_STORE_SECRET, 'put'],
+    [bridgeEnvironment.MOBILE_ATOMIC_STORE_URL, 'Bearer ' + bridgeEnvironment.MOBILE_ATOMIC_STORE_SECRET, 'get'],
+    [bridgeEnvironment.MOBILE_ATOMIC_STORE_URL, 'Bearer ' + bridgeEnvironment.MOBILE_ATOMIC_STORE_SECRET, 'compareAndSet'],
+  ])
+})
+
+test('bridge config rejects unsafe URLs or secrets and never falls back to direct', async () => {
+  const calls = []
+  const rdb = { rpc() { calls.push('direct'); throw new Error('must not fall back to direct') } }
+  for (const patch of [
+    { WESHIRT_STORAGE_MODE: '' },
+    { SITE_STORE_URL: 'https://127.0.0.1/store' },
+    { SITE_STORE_URL: 'https://fixture.ap-shanghai.app.tcloudbase.com.evil.invalid/store' },
+    { SITE_STORE_URL: 'https://fixture.ap-shanghai.app.tcloudbase.com:443/store' },
+    { SITE_STORE_URL: 'https://fixture.ap-shanghai.app.tcloudbase.com/store?token=private' },
+    { SITE_STORE_URL: 'https://fixture.ap-shanghai.app.tcloudbase.com/store#fragment' },
+    { SITE_STORE_URL: 'https://fixture.ap-shanghai.app.tcloudbase.com/%2e%2e/store' },
+    { SITE_STORE_URL: 'https://user:private@fixture.ap-shanghai.app.tcloudbase.com/store' },
+    { SITE_STORE_URL: bridgeEnvironment.MOBILE_ATOMIC_STORE_URL },
+    { SITE_STORE_SECRET: bridgeEnvironment.MOBILE_ATOMIC_STORE_SECRET },
+    { MOBILE_ATOMIC_STORE_SECRET: 'invalid_private_secret \n followed by characters' },
+  ]) assert.throws(
+    () => cloudBaseStorage({ env: { ...bridgeEnvironment, ...patch }, rdb }),
+    error => !error.message.includes('private'),
+  )
+  const options = {
+    rdb, env: bridgeEnvironment, async fetch() { calls.push('bridge'); return new Response('fixture', { status: 403 }) },
+  }
+  const { store } = cloudBaseStorage(options)
+  await assert.rejects(store.get('meta:site'), { code: 'site_store_unavailable', siteStoreFailure: 'http_403' })
+  assert.deepEqual(calls, ['bridge'])
 })
