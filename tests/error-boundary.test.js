@@ -75,10 +75,12 @@ for (const scenario of [
   await assertFailure(f, result)
 })
 
-test('未被路由捕获的运行时配置异常也走同一固定错误边界', async (t) => {
+test('登录配置异常走统一错误边界，非法输入不读取配置', async (t) => {
   const f = await fixture(t)
   f.failures.add('meta:dingtalk')
-  const result = await f.call('/api/dingtalk/login-url')
+  assert.equal((await f.call('/api/dingtalk/login-url')).status, 400)
+  assert.equal(f.hits.has('meta:dingtalk'), false)
+  const result = await f.call('/api/dingtalk/login-url?device=' + 'a'.repeat(32))
   assert.ok(f.hits.get('meta:dingtalk'))
   await assertFailure(f, result)
 })

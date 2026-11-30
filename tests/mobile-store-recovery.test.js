@@ -6,7 +6,7 @@ const env = { MOBILE_ATOMIC_STORE_URL: 'https://bridge.example/atomic', MOBILE_A
 const ok = result => Response.json({ protocolVersion: 1, ok: true, result })
 
 test('transient bridge read failures recover once and return the fresh authoritative result', async () => {
-  for (const kind of ['http', 'network', 'body']) {
+  for (const kind of [503, 545, 'network', 'body']) {
     let calls = 0
     const remote = createRemoteMobileAtomicStore(env, async (_url, options) => {
       assert.equal(JSON.parse(options.body).op, 'get')
@@ -14,7 +14,7 @@ test('transient bridge read failures recover once and return the fresh authorita
       if (++calls === 1) {
         if (kind === 'network') throw Error('connection reset')
         if (kind === 'body') return new Response(new ReadableStream({ start(c) { c.error(Error('read interrupted')) } }))
-        return new Response('unavailable', { status: 503 })
+        return new Response('unavailable', { status: kind })
       }
       return ok({ version: 'after-recovery', value: { revoked: true } })
     })

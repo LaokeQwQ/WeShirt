@@ -80,10 +80,11 @@ export function clearAdminSession() {
 // 作用：token 丢了（清缓存之外的情况 / 换标签页 / 后端偶发 401）也能续用同一身份，
 // 而不是默默给你建一个新匿名用户（那会让用户觉得「我的资料又变了」）。
 // 注意不能用 user id 当密钥——那是公开可见的，等于送人冒用身份。
-function getDeviceSecret() {
+function getDeviceSecret(create = true) {
   try {
     let s = localStorage.getItem(DEVICE_KEY)
     if (s && /^[a-f0-9]{32,128}$/i.test(s)) return s.toLowerCase()
+    if (!create) return ''
     const buf = new Uint8Array(16)
     crypto.getRandomValues(buf)
     s = [...buf].map((b) => b.toString(16).padStart(2, '0')).join('')
@@ -127,7 +128,11 @@ function fireNeedLogin() {
 // 现在只做「设备密钥换 token」：身份只能由钉钉登录产生。
 // 没有绑定过的设备返回 need_login，这里转成 NEED_LOGIN 抛给上层。
 const reauth = createSingleFlight(async function ({ silent = false } = {}) {
-  const device = getDeviceSecret()
+  const device = getDeviceSecret(false)
+  if (!device) {
+    if (!silent) fireNeedLogin()
+    throw apiError('请先登录', { status: 401, code: 'need_login', sentinel: true })
+  }
   const revision = sessionRevision
   let res
   try { res = await fetch(BASE + '/api/auth', {

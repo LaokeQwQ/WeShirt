@@ -10,6 +10,7 @@ import { resolveMachineTime } from '../packages/core/machine-time.js'
 import { applyRegisteredAvailability } from '../packages/core/availability.js'
 import { applyMachineHealth } from '../packages/core/operations.js'
 import { recordRequestFailure } from './request-safety.js'
+import { persistAudit } from './audit-middleware.js'
 import { ASSISTANT_PHOTO_BODY_BYTES, ASSISTANT_PHOTO_PROMPT, normalizeAssistantPhoto } from '../packages/core/assistant-vision.js'
 import { deepSeekSpeechKey, readSpeechWav, transcribeSpeech } from './assistant-speech.js'
 import { assistantRefusalGuard, speechOrChatBlocked } from './assistant-refusal.js'
@@ -23,6 +24,22 @@ const json = (data, status = 200, headers = {}) => new Response(JSON.stringify(d
 const publicError = error => error instanceof AssistantError ? { code: error.code, message: error.message, status: error.status, ...(error.blockedUntil ? { blockedUntil: error.blockedUntil } : {}) }
   : { code: 'unavailable', message: '助手服务暂时不可用，请稍后再试', status: 503 }
 const fail = error => { const { status, ...body } = publicError(error); return json({ error: body }, status) }
+const providerFailureCategories = new Set(['provider_http', 'provider_dns', 'provider_network', 'provider_timeout', 'provider_stream_error', 'provider_response_read', 'provider_response_format', 'provider_response_size'])
+function providerFailureDetail(error) {
+  const diagnostic = error instanceof AssistantError ? error.providerFailure : null
+  if (!providerFailureCategories.has(diagnostic?.category)) return null
+  const { category, status } = diagnostic
+  return { failureCategory: category, ...(Number.isInteger(status) && status >= 100 && status <= 599 ? { upstreamStatus: status } : {}) }
+}
+
+function auditChatFailure(store, eventId, error, diagnostic, streaming) {
+  return logEvent(store, {
+    type: 'error', level: error.status >= 500 ? 'error' : 'warn',
+    action: streaming ? 'AI 流式回答失败' : 'AI 回答失败',
+    target: streaming ? '/api/assistant/chat/stream' : '/api/assistant/chat',
+    detail: { eventId, status: error.status, code: error.code, ...diagnostic },
+  })
+}
 const own = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key)
 const configKey = 'assistant:config'
 const memoryKey = (id) => `assistant:memory:${id}`
@@ -86,7 +103,7 @@ function chatStream(c, store, run) {
       if (!controller.signal.aborted) {
         const error = publicError(problem)
         await send('error', { error: { ...error, eventId } })
-        await logEvent(store, { type: 'error', level: error.status >= 500 ? 'error' : 'warn', action: 'AI 流式回答失败', target: '/api/assistant/chat/stream', detail: { eventId, status: error.status, code: error.code } })
+        await auditChatFailure(store, eventId, error, providerFailureDetail(problem), true)
       }
     } finally {
       clearInterval(heartbeat)
@@ -434,7 +451,13 @@ export function registerAssistantRoutes(app, { store, env = {}, authenticate, ch
       await store.put(historyKey(user.id), messages)
       return { reply, messages: pruneHistory(conversationId ? messages.filter(message => message.conversationId === conversationId) : messages), context, usage: visibleUsage(usage) }
     }, streaming ? STREAM_LEASE_MS : undefined))
-    return streaming ? chatStream(c, store, generate) : json(await generate())
+    if (streaming) return chatStream(c, store, generate)
+    try { return json(await generate()) }
+    catch (error) {
+      const diagnostic = providerFailureDetail(error)
+      if (diagnostic) await persistAudit(c, auditChatFailure(store, c.get('eventId'), publicError(error), diagnostic, false))
+      throw error
+    }
   })
   app.post('/api/assistant/chat', chat(false))
   app.post('/api/assistant/chat/stream', chat(true))

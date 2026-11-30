@@ -106,6 +106,21 @@ test('HEAD and explicit tokenized prefetch never exchange a code; subsequent nor
   assert.deepEqual(counts(),{exchanges:1,profiles:1})
 })
 
+test('login URL uses saved DingTalk settings without reading the school or writing signed state', async () => {
+  const store = createMemoryStore(), get = store.get, reads = []
+  await store.put('meta:dingtalk', { appKey: 'saved-synthetic-app', appSecret: 'saved-synthetic-key' })
+  store.get = async (key, fallback) => { reads.push(key); return get(key, fallback) }
+  const app = createApp({ store, env })
+  const response = await app.request('/api/dingtalk/login-url?device=' + device)
+  assert.equal(response.status, 200)
+  const url = new URL((await response.json()).url)
+  assert.equal(url.searchParams.get('client_id'), 'saved-synthetic-app')
+  const state = await verifyTicket(url.searchParams.get('state'), env.AUTH_SECRET)
+  assert.equal(state.d, device)
+  assert.deepEqual(reads, ['meta:dingtalk'])
+  assert.deepEqual(await store.list('oauthstate:'), [])
+})
+
 test('concurrent callbacks across apps sharing a store reuse one result and one device-bound claim',async(t)=>{
   const {app,store}=await setup(),second=createApp({store,env}),counts=mockSuccess(t),state=await stateTicket()
   const responses=await Promise.all([callback(app,state),callback(second,state),callback(app,state)])

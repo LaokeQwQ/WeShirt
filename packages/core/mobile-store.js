@@ -63,7 +63,7 @@ export function createRemoteMobileAtomicStore(env = {}, fetcher = fetch) {
         try { response = await fetcher(url.href, { method: 'POST', redirect: 'error', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + secret }, body: JSON.stringify(payload), signal: controller.signal }) }
         catch { transient = true; throw error() }
         if (!response.ok) {
-          transient = [408, 500, 502, 503, 504].includes(response.status)
+          transient = [408, 500, 502, 503, 504, 545].includes(response.status)
           await response.body?.cancel().catch(() => {})
           throw error()
         }

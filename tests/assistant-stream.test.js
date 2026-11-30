@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Hono } from 'hono'
 import { assistantConfig, callAssistant } from '../packages/core/assistant.js'
+import { listEvents } from '../packages/core/auditlog.js'
 import { createMemoryStore } from '../packages/core/store.js'
 import { registerAssistantRoutes } from '../server/assistant.js'
 import { registerRequestSafety } from '../server/request-safety.js'
@@ -128,6 +129,60 @@ test('drops partial history and reports a tracked error if the provider disconne
   assert.match(body, new RegExp(response.headers.get('x-event-id')))
   assert.doesNotMatch(body, /event: done|example-private-key/)
   assert.equal(await store.get('assistant:history:member'), null)
+})
+
+test('stream reports the local tool cap as 422 without replaying the provider request', async () => {
+  let requests = 0
+  const tool = { type: 'function_call', name: 'get_machine_status', call_id: 'tool1', arguments: '{"kind":"washer"}' }
+  const { store, request } = await fixture(async () => { requests++; return fragmentedProvider([responses(tool)]) })
+  const response = await request()
+  const body = await response.text()
+  const eventId = response.headers.get('x-event-id')
+  assert.match(body, /"code":"tool_limit".*"status":422/)
+  assert.equal(requests, 3)
+  assert.equal(await store.get('assistant:history:member'), null)
+  const audit = (await listEvents(store, { keyword: eventId })).events.find(event => event.action === 'AI 流式回答失败')
+  assert.deepEqual(audit?.detail, { eventId, status: 422, code: 'tool_limit' })
+  assert.equal(audit.level, 'warn')
+})
+
+test('genuine provider failures preserve only fixed diagnostic categories and observed statuses in stream audit', async () => {
+  const privateDetail = 'sensitive-provider.example?token=fixture-private-token'
+  const cases = [
+    { failureCategory: 'provider_http', upstreamStatus: 429, fetch: () => new Response(privateDetail, { status: 429 }) },
+    { failureCategory: 'provider_stream_error', upstreamStatus: 200, fetch: () => fragmentedProvider([{ type: 'error', error: { code: privateDetail } }]) },
+    { failureCategory: 'provider_network', fetch: () => { throw new TypeError(privateDetail) } },
+    { failureCategory: 'provider_timeout', code: 'timeout', status: 504, fetch: () => { throw new DOMException(privateDetail, 'TimeoutError') } },
+  ]
+  for (const { fetch, code = 'upstream_error', status = 502, ...diagnostic } of cases) {
+    let requests = 0
+    const { store, request } = await fixture(async () => { requests++; return fetch() })
+    const response = await request()
+    const body = await response.text()
+    const eventId = response.headers.get('x-event-id')
+    assert.match(body, new RegExp(`"code":"${code}".*"status":${status}`))
+    assert.doesNotMatch(body, /failureCategory|upstreamStatus|fixture-private-token/)
+    const { events } = await listEvents(store, { keyword: eventId })
+    const audit = events.find(event => event.action === 'AI 流式回答失败')
+    assert.deepEqual(audit?.detail, { eventId, status, code, ...diagnostic })
+    assert.doesNotMatch(JSON.stringify(events), /fixture-private-token|sensitive-provider|example-private-key/)
+    assert.equal(requests, 1)
+  }
+})
+
+test('nonstream assistant failures retain provider diagnostics only in audit', async () => {
+  let requests = 0
+  const { store, request } = await fixture(async () => { requests++; return new Response('fixture-private-token', { status: 401 }) })
+  const response = await request('member', '洗衣建议', '/api/assistant/chat')
+  const body = await response.text()
+  const eventId = response.headers.get('x-event-id')
+  assert.equal(response.status, 502)
+  assert.doesNotMatch(body, /failureCategory|upstreamStatus|fixture-private-token/)
+  const { events } = await listEvents(store, { keyword: eventId })
+  const audit = events.find(event => event.action === 'AI 回答失败')
+  assert.deepEqual(audit?.detail, { eventId, status: 502, code: 'upstream_error', failureCategory: 'provider_http', upstreamStatus: 401 })
+  assert.doesNotMatch(JSON.stringify(events), /fixture-private-token|example-private-key/)
+  assert.equal(requests, 1)
 })
 
 test('cancelling a stream aborts upstream and releases the chat slot for a retry', async (t) => {

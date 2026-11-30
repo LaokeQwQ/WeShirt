@@ -243,6 +243,15 @@ async function safeAssistantHost(endpoint, resolveHost) {
 }
 const providerHeaders = config => config.protocol === 'anthropic' ? { 'Content-Type':'application/json', 'x-api-key':config.apiKey, 'anthropic-version':'2023-06-01' } : { 'Content-Type':'application/json', Authorization:'Bearer ' + config.apiKey }
 
+function withProviderFailure(error, category, status) {
+  error.providerFailure = { category, ...(Number.isInteger(status) && status >= 100 && status <= 599 ? { status } : {}) }
+  return error
+}
+
+function upstreamFailure(category, status, code = 'upstream_error', message = 'AI 服务暂时不可用，请稍后重试') {
+  return withProviderFailure(new AssistantError(code, message, 502), category, status)
+}
+
 export async function discoverAssistantModels({ config, fetchImpl = globalThis.fetch, resolveHost, timeoutMs = 8000 }) {
   if (!config.apiKey || !config.endpoint) throw new AssistantError('not_configured','请先填写 API 地址和密钥',409)
   const endpoint = normalizeEndpoint(config.endpoint,config.protocol)
@@ -362,7 +371,11 @@ export async function callAssistant({ config, input, photoData, deepThink = fals
       if (budgetedSize(body) > limit - 1024) throw new AssistantError('context_limit','当前模型上下文不足，请清空对话或选择更大上下文的模型',409)
       context.estimatedTokensUpperBound = budgetedSize(body)
       onContext?.({compressed:context.compressed,removed:context.removed,estimatedTokensUpperBound:context.estimatedTokensUpperBound,contextLimit:limit})
-      await safeAssistantHost(endpoint,resolveHost)
+      try { await safeAssistantHost(endpoint, resolveHost) }
+      catch (error) {
+        if (error instanceof AssistantError) throw error
+        throw upstreamFailure('provider_dns')
+      }
       checkActive()
       await beforeRequest?.()
       checkActive()
@@ -372,45 +385,68 @@ export async function callAssistant({ config, input, photoData, deepThink = fals
         const field = protocol === 'responses' ? 'input' : 'messages'
         body[field] = body[field].map(message => message === currentTurn ? { ...message, content: assistantImageContent(input, photoData, protocol) } : message)
       }
-      const response = await fetchImpl(endpoint, { method:'POST', redirect:'error', signal:controller.signal, headers, body:JSON.stringify(body),
-        ...(onDelta ? { eo: { timeoutSetting: { readTimeout: timeoutMs } } } : {}) })
+      let response
+      try {
+        response = await fetchImpl(endpoint, { method:'POST', redirect:'error', signal:controller.signal, headers, body:JSON.stringify(body),
+          ...(onDelta ? { eo: { timeoutSetting: { readTimeout: timeoutMs } } } : {}) })
+      } catch (error) {
+        if (error?.name === 'TimeoutError') {
+          throw withProviderFailure(new AssistantError('timeout', 'AI 响应超时，请稍后再试', 504), 'provider_timeout')
+        }
+        throw upstreamFailure('provider_network')
+      }
       if (!response.ok) {
         if (deepSeek && response.status === 400) {
           const fault = await readBoundedJson(response, 8192, controller.signal).catch(() => null)
           if (typeof fault?.error?.message === 'string' && /content exists risk/i.test(fault.error.message)) throw assistantRefusal()
         } else await response.body?.cancel().catch(() => {})
-        if (photoData && [400, 413, 415, 422].includes(response.status)) throw new AssistantError('photo_not_supported', '当前 AI 模型未接受照片，请选择支持图片的模型或改用文字', 422)
-        throw new AssistantError('upstream_error','AI 服务暂时不可用，请检查协议、模型或稍后重试',502)
+        if (photoData && [400, 413, 415, 422].includes(response.status)) {
+          throw withProviderFailure(new AssistantError('photo_not_supported', '当前 AI 模型未接受照片，请选择支持图片的模型或改用文字', 422), 'provider_http', response.status)
+        }
+        throw upstreamFailure('provider_http', response.status, 'upstream_error', 'AI 服务暂时不可用，请检查协议、模型或稍后重试')
       }
+      const invalidResponse = (message = 'AI 返回格式无效') => upstreamFailure('provider_response_format', response.status, 'upstream_format', message)
       let data, streamed = false
       if (onDelta && isEventStream(response)) {
-        data = await readAssistantStream(response, { protocol, responseBytes: ASSISTANT_LIMITS.responseBytes, signal: controller.signal,
-          onDelta: text => { if (!deepSeek) { streamed = true; checkActive(); return onDelta(text) } } })
+        try {
+          data = await readAssistantStream(response, { protocol, responseBytes: ASSISTANT_LIMITS.responseBytes, signal: controller.signal,
+            onDelta: text => { if (!deepSeek) { streamed = true; checkActive(); return onDelta(text) } } })
+        } catch (error) {
+          checkActive()
+          if (error instanceof AssistantError) {
+            if (error.code === 'upstream_error') throw withProviderFailure(error, 'provider_stream_error', response.status)
+            if (error.code === 'upstream_format') throw withProviderFailure(error, 'provider_response_format', response.status)
+            if (error.code === 'upstream_size') throw withProviderFailure(error, 'provider_response_size', response.status)
+            throw error
+          }
+          throw upstreamFailure('provider_response_read', response.status)
+        }
       } else {
         try { data = await readBoundedJson(response,ASSISTANT_LIMITS.responseBytes,controller.signal) }
         catch (error) {
           checkActive()
-          if (error?.code === 'body_too_large') throw new AssistantError('upstream_size','AI 响应过大，请缩短问题后重试',502)
-          throw new AssistantError('upstream_format','AI 返回格式无效，请稍后再试',502)
+          if (error?.code === 'body_too_large') throw upstreamFailure('provider_response_size', response.status, 'upstream_size', 'AI 响应过大，请缩短问题后重试')
+          if (error?.code === 'bad_json') throw invalidResponse('AI 返回格式无效，请稍后再试')
+          throw upstreamFailure('provider_response_read', response.status)
         }
       }
       checkActive()
       checkAssistantRefusal(data)
       let calls, reply, append
       if (protocol === 'responses') {
-        if (!Array.isArray(data?.output) || data.output.length > 20) throw new AssistantError('upstream_format','AI 返回格式无效',502)
+        if (!Array.isArray(data?.output) || data.output.length > 20) throw invalidResponse()
         calls = data.output.filter(row => row?.type === 'function_call').map(row => ({name:row.name,id:row.call_id,args:row.arguments}))
         reply = data.output.filter(row => row?.type === 'message' && row.role === 'assistant').flatMap(row => Array.isArray(row.content) ? row.content : []).filter(row => row?.type === 'output_text' && typeof row.text === 'string').map(row => row.text).join('\n')
         append = () => messages.push(...data.output.filter(row => row?.type !== 'message'))
       } else if (protocol === 'chat-completions') {
         const message = data?.choices?.[0]?.message
-        if (!plainObject(message) || (message.tool_calls != null && !Array.isArray(message.tool_calls))) throw new AssistantError('upstream_format','AI 返回格式无效',502)
-        calls = (message.tool_calls || []).map(row => ({name:row.function?.name,id:row.id,args:row.function?.arguments}))
+        if (!plainObject(message) || (message.tool_calls != null && !Array.isArray(message.tool_calls))) throw invalidResponse()
+        calls = (message.tool_calls || []).map(row => ({name:row?.function?.name,id:row?.id,args:row?.function?.arguments}))
         reply = typeof message.content === 'string' ? message.content : ''
         append = () => messages.push({role:'assistant',content:message.content || null,tool_calls:message.tool_calls,
           ...(deepSeek ? { reasoning_content: message.reasoning_content || '' } : {})})
       } else {
-        if (!Array.isArray(data?.content) || data.content.length > 20) throw new AssistantError('upstream_format','AI 返回格式无效',502)
+        if (!Array.isArray(data?.content) || data.content.length > 20) throw invalidResponse()
         calls = data.content.filter(row => row?.type === 'tool_use').map(row => ({name:row.name,id:row.id,args:row.input}))
         reply = data.content.filter(row => row?.type === 'text' && typeof row.text === 'string').map(row => row.text).join('\n')
         // Keep signed thinking blocks with the tool turn; never display them as the answer.
@@ -418,17 +454,19 @@ export async function callAssistant({ config, input, photoData, deepThink = fals
       }
       if (!calls.length) {
         reply = reply.trim()
-        if (!reply || reply.length > 6000) throw new AssistantError('upstream_format','AI 未返回可用回答，请换一种问法',502)
+        if (!reply || reply.length > 6000) throw invalidResponse('AI 未返回可用回答，请换一种问法')
         if (onDelta && !streamed) await onDelta(reply)
         return reply
       }
-      if (round === 2 || calls.length > 1) throw new AssistantError('tool_limit','AI 查询次数已达上限，请缩短问题后重试',502)
+      if (round === 2 || calls.length > 1) throw new AssistantError('tool_limit','AI 查询次数已达上限，请缩短问题后重试',422)
       const call = calls[0]
       const tool = tools.find(item => item.name === call.name)
-      if (!tool || typeof call.id !== 'string' || !call.id || call.id.length > 200) throw new AssistantError('unsupported_tool','AI 请求了不支持的工具',502)
+      if (!tool || typeof call.id !== 'string' || !call.id || call.id.length > 200) {
+        throw upstreamFailure('provider_response_format', response.status, 'unsupported_tool', 'AI 请求了不支持的工具')
+      }
       let args
-      try { args = typeof call.args === 'string' ? JSON.parse(call.args) : call.args } catch { throw new AssistantError('upstream_format','AI 查询参数无效',502) }
-      if (!validAssistantToolArgs(tool, args)) throw new AssistantError('upstream_format','AI 查询参数无效',502)
+      try { args = typeof call.args === 'string' ? JSON.parse(call.args) : call.args } catch { throw invalidResponse('AI 查询参数无效') }
+      if (!validAssistantToolArgs(tool, args)) throw invalidResponse('AI 查询参数无效')
       if (streamed) await onReset?.()
       checkActive()
       const status = tool === MACHINE_TOOL ? await getStatus(args.kind) : await getOwnLaundry(args.scope)
@@ -441,6 +479,6 @@ export async function callAssistant({ config, input, photoData, deepThink = fals
     }
   }
   try { return await Promise.race([run(),interruption]) }
-  catch(error) { checkActive(); if (error instanceof AssistantError) throw error; throw new AssistantError('upstream_error','AI 服务暂时不可用，请稍后再试',502) }
+  catch (error) { checkActive(); throw error }
   finally { clearTimeout(timer); signal?.removeEventListener('abort', cancel); controller.abort() }
 }

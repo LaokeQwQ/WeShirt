@@ -5,15 +5,16 @@ import { DEFAULT_OPERATIONS_CONFIG, normalizeOperationsConfig, buildQueueSchedul
 import { getSiteConfig } from './site.js'
 import { registerCommunityRoutes } from './community.js'
 import { resolveMachineKind } from '../packages/core/machine-kind.js'
+import { communitySnapshot } from './community-snapshot.js'
 
 const maskNick = (value) => String(value || '同学').slice(0, 1) + '**'
 const validId = (value) => typeof value === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(value)
 
 export function registerOperationsRoutes(app, { store, env = {}, authenticate, checkAdmin, checkSuperAdmin, notify, moderation, now = () => Date.now() }) {
   const bid = env.BUILDING_ID || 'b1'
-  const resolveUser = async (c) => {
+  const resolveUser = async (c, source = store) => {
     const value = await authenticate?.(c)
-    return typeof value === 'string' ? store.get('user:' + value, null) : value
+    return typeof value === 'string' ? source.get('user:' + value, null) : value
   }
   const ensureUser = async (c) => {
     const user = await resolveUser(c)
@@ -26,12 +27,11 @@ export function registerOperationsRoutes(app, { store, env = {}, authenticate, c
     if (text.length > 4096) return null
     try { const value = JSON.parse(text); return value && typeof value === 'object' && !Array.isArray(value) ? value : null } catch { return null }
   }
-  const context = async () => {
-    const [entry, mapping, health, site] = await Promise.all([store.get(`machines:${bid}`, null), store.get(`mapping:${bid}`, null), store.get(`operations:health:${bid}`, {}), getSiteConfig(store)])
+  const context = async (source = store) => {
+    const [entry, mapping, health, site] = await Promise.all([source.get(`machines:${bid}`, null), source.get(`mapping:${bid}`, null), source.get(`operations:health:${bid}`, {}), getSiteConfig(source)])
     const slotMap = mapping?.mapping || {}
     const board = entry?.board ? applyMachineHealth(entry.board, health, now()) : null
     const machines = (board?.floors || []).flatMap((f) => f.machines || []).map((m) => {
-      const slots = Object.entries(slotMap).filter(([, id]) => id != null && String(id) === String(m.id)).map(([slot]) => slot)
       const kind = resolveMachineKind(m, slotMap)
       return { ...m, id: String(m.id), kind, dormBuilding: resolveMachineDorm(m, slotMap, site.buildings) }
     }).filter(machine=>!site.buildings.some(building=>building.enabled===false&&building.code===machine.dormBuilding))
@@ -40,18 +40,17 @@ export function registerOperationsRoutes(app, { store, env = {}, authenticate, c
   const dormFilter = async (value) => !value || Boolean(normalizeDormBuilding(value, (await getSiteConfig(store)).buildings))
   const queuePublic = (entry, user) => ({ id: entry.id, machineId: entry.machineId, nick: maskNick(entry.nick), avatar: normalizeAvatar(entry.avatar), at: entry.at, position: entry.position,
     mine: Boolean(user?.id && entry.userId === user.id), durationMin: entry.durationMin, startAt: entry.startAt, eta: entry.eta, endAt: entry.endAt, waitMin: entry.waitMin, estimated: true, uncertain: entry.uncertain })
-  const scheduled = async (user, filter = {}) => {
-    const { machines } = await context()
-    const list = (await store.get(`queue:${bid}`, [])) || []
+  const scheduled = (list, machines, user, filter) => {
     const byId = new Map(machines.map((m) => [m.id, m]))
-    return buildQueueSchedule(list.filter(q=>byId.has(String(q.machineId))), machines, now()).filter((q) => (!filter.machineId || String(q.machineId) === filter.machineId) && (!filter.dorm || byId.get(String(q.machineId))?.dormBuilding === filter.dorm)).map((q) => queuePublic(q, user))
+    return buildQueueSchedule((list || []).filter(q=>byId.has(String(q.machineId))), machines, now()).filter((q) => (!filter.machineId || String(q.machineId) === filter.machineId) && (!filter.dorm || byId.get(String(q.machineId))?.dormBuilding === filter.dorm)).map((q) => queuePublic(q, user))
   }
 
   app.get('/api/queue', async (c) => {
     const dorm = c.req.query('dorm') || ''
-    if (!(await dormFilter(dorm))) return apiErr('bad_param', '住宿楼无效')
-    const user = await resolveUser(c)
-    return json({ queue: await scheduled(user, { machineId: c.req.query('machineId') || '', dorm }), updatedAt: new Date(now()).toISOString() })
+    const source = communitySnapshot(c, store).store
+    const [{ machines, buildings }, list, user] = await Promise.all([context(source), source.get(`queue:${bid}`, []), resolveUser(c, source)])
+    if (dorm && !normalizeDormBuilding(dorm, buildings)) return apiErr('bad_param', '住宿楼无效')
+    return json({ queue: scheduled(list, machines, user, { machineId: c.req.query('machineId') || '', dorm }), updatedAt: new Date(now()).toISOString() })
   })
 
   app.post('/api/queue', async (c) => {
@@ -75,7 +74,7 @@ export function registerOperationsRoutes(app, { store, env = {}, authenticate, c
       list.push(entry)
       await store.put(`queue:${bid}`, list)
       await store.put(rate, now())
-      const queue = await scheduled(user, { machineId: machine.id })
+      const queue = scheduled(list, machines, user, { machineId: machine.id })
       return json({ entry: queue.find((q) => q.id === entry.id), queue })
     })
   })
@@ -84,11 +83,12 @@ export function registerOperationsRoutes(app, { store, env = {}, authenticate, c
     const user = await ensureUser(c)
     if (!user) return apiErr('unauthorized', '取消排队需要先登录', 401)
     return withOperationLock(store, `queue:${bid}`, async () => {
-      const list = (await store.get(`queue:${bid}`, [])) || []
+      const [stored, { machines }] = await Promise.all([store.get(`queue:${bid}`, []), context()])
+      const list = stored || []
       const machineId = c.req.query('machineId') || ''
       const next = list.filter((q) => !(q.userId === user.id && (!machineId || String(q.machineId) === machineId)))
       await store.put(`queue:${bid}`, next)
-      return json({ ok: true, removed: list.length - next.length, queue: await scheduled(user, { machineId }) })
+      return json({ ok: true, removed: list.length - next.length, queue: scheduled(next, machines, user, { machineId }) })
     })
   })
 

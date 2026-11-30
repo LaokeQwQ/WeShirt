@@ -203,10 +203,20 @@ export function createMobileAuth({ store, env = {}, atomicStore, identityProvide
       const refreshExpiresAt = Math.min(at + MOBILE_REFRESH_MS, hardExpiresAt)
       if (session.refreshExpiresAt <= at || refreshExpiresAt <= at) invalidRefresh()
       // Rotate both credentials in one durable CAS. Exactly one concurrent
-      // refresh wins. A lost response requires login; stale tokens never win.
+      // refresh wins. A missing bridge response can be checked by reading back.
       const next = { ...session, accessHash: await mobileDigest(access), accessExpiresAt: Math.min(at + MOBILE_ACCESS_SECONDS * 1000, refreshExpiresAt), refreshHash: await mobileDigest(refresh), refreshExpiresAt, hardExpiresAt }
       await authStage('refresh_session_rotate', async () => {
-        if (!await cas(key, row, next, refreshExpiresAt)) invalidRefresh()
+        let rotated
+        try { rotated = await cas(key, row, next, refreshExpiresAt) }
+        catch (error) {
+          if (error?.message !== 'mobile_store_unavailable') throw error
+          const saved = (await atomicStore.get(key).catch(() => null))?.value
+          if (!saved || saved.revoked || saved.userId !== next.userId || saved.installationId !== next.installationId ||
+            saved.accessExpiresAt !== next.accessExpiresAt || saved.refreshExpiresAt !== next.refreshExpiresAt ||
+            !timingSafeEqual(saved.accessHash, next.accessHash) || !timingSafeEqual(saved.refreshHash, next.refreshHash)) throw error
+          rotated = true
+        }
+        if (!rotated) invalidRefresh()
       })
       return { ...response(parsed.sessionId, access, refresh, user), expiresIn: Math.floor((next.accessExpiresAt - at) / 1000), refreshExpiresIn: Math.floor((refreshExpiresAt - at) / 1000) }
     },
