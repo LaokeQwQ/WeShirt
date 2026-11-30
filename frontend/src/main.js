@@ -22,10 +22,10 @@ import { safeLoginTarget, canAutoDingLogin } from './loginFlow'
 async function preclaim() {
   const hash = location.hash || ''
   const [path, query = ''] = hash.slice(1).split('?')
-  if (path !== '/login') return false
+  if (path !== '/login') return null
   const params = new URLSearchParams(query)
   const code = params.get('k')
-  if (!code) return false
+  if (!code) return null
   const target = safeLoginTarget(params.get('to') || sessionStorage.getItem('ws_login_to'))
   sessionStorage.removeItem('ws_login_to')
   // 无论成功失败都消费URL参数，避免挂载登录页后重复兑换。
@@ -33,27 +33,28 @@ async function preclaim() {
   try {
     const data = await claimCode(code)
     history.replaceState(null, '', location.pathname + location.search + '#' + target)
-    return data
+    return { session: data }
   } catch (error) {
     // A refreshed OAuth callback can carry an already-consumed claim. Restore
     // only this browser's bound device; never make the claim reusable.
     try {
       const data=await restoreDeviceSession({silent:true})
       history.replaceState(null, '', location.pathname + location.search + '#' + target)
-      return data
+      return { session: data }
     } catch { /* A new/unbound device still needs a fresh authorization. */ }
     const failed=new URLSearchParams({e:'claim_failed',to:target})
     if(/^(?:evt|client)_[a-f0-9]{24}$/.test(error?.eventId||'') && Number.isInteger(error?.status) && (error.status===0 || error.status>=100 && error.status<=599)){
       failed.set('eventId',error.eventId);failed.set('status',String(error.status))
     }
     history.replaceState(null, '', location.pathname + location.search + '#/login?' + failed)
-    return false
+    return { session: null }
   }
 }
 
 async function boot() {
   // 先换码再挂载：目标环境不支持顶层 await，所以整体包一层 async 函数
-  const claimed = await preclaim()
+  const callback = await preclaim()
+  const claimed = callback?.session
 
   const app = createApp(App)
   app.use(createPinia())
@@ -64,8 +65,9 @@ async function boot() {
   if (claimed) {
     userStore.token = claimed.token
     userStore.applyUser(claimed.user)
-    userStore.ready = true
   }
+  // The callback already tried device recovery when claiming the code failed.
+  if (callback) userStore.ready = true
   setToken(userStore.token)
   // Router history was constructed when modules loaded, before preclaim changed
   // native history. Synchronize it so initial navigation cannot replay old ?k.
@@ -75,7 +77,7 @@ async function boot() {
   // Public pages retain their immediate first render and recover below.
   let bootstrapped=false
   const requested=router.resolve(initialPath)
-  if(!claimed && !userStore.isLoggedIn && requested.meta.login){
+  if(!callback && !userStore.isLoggedIn && requested.meta.login){
     await userStore.bootstrap()
     bootstrapped=true
   }
@@ -111,8 +113,8 @@ async function boot() {
       await router.replace({path:'/login',query:{to:safeLoginTarget(cur.fullPath)}})
     }
   }
-  if (!claimed && !bootstrapped) userStore.bootstrap().then(maybeOpenDingLogin).catch(() => console.warn('恢复登录态失败，请稍后重试'))
-  else if (!claimed) maybeOpenDingLogin()
+  if (!callback && !bootstrapped) userStore.bootstrap().then(maybeOpenDingLogin).catch(() => console.warn('恢复登录态失败，请稍后重试'))
+  else if (!callback) maybeOpenDingLogin()
 }
 
 boot()

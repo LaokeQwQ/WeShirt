@@ -166,7 +166,7 @@ test('refresh rotation failure exposes its audit stage without repeating an unce
   const f = await fixture(), row = await f.createChallenge(), session = await f.auth.exchange(exchangeBody(row)), original = f.atomicStore.compareAndSet
   let rotations = 0
   f.atomicStore.compareAndSet = async (...args) => {
-    if (args[0].startsWith('mobile:session:')) { rotations++; await original(...args); throw Error('mobile_store_unavailable') }
+    if (args[0].startsWith('mobile:session:')) { rotations++; throw Error('mobile_store_unavailable') }
     return original(...args)
   }
   const result = await authApp(f).request('/api/mobile/auth/refresh', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ installationId: 'test_installation_alpha', refreshToken: session.refreshToken }) })
@@ -175,7 +175,6 @@ test('refresh rotation failure exposes its audit stage without repeating an unce
   assert.equal(body.error.eventId, logs[0].detail.eventId)
   assert.equal(logs[0].detail.authStage, 'refresh_session_rotate')
   assert.equal(rotations, 1)
-  await assert.rejects(f.auth.refresh({ installationId: 'test_installation_alpha', refreshToken: session.refreshToken }), { code: 'invalid_refresh_token', status: 401 })
-  assert.equal(rotations, 1)
+  assert.equal(await f.auth.verifyAccessToken(session.accessToken), session.user.id)
   assert.equal(JSON.stringify([body, logs]).includes(session.refreshToken), false)
 })

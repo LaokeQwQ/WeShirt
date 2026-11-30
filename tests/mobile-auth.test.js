@@ -71,6 +71,29 @@ test('refresh rotation is atomic across independent workers; logout revokes imme
   assert.equal(installation.token, null); assert.equal(installation.userId, null)
   await assert.rejects(f.auth.refresh({ ...refresh, refreshToken: rotated.refreshToken }), error => error.status === 401)
 })
+
+test('refresh checks a lost commit response without issuing another rotation', async () => {
+  for (const committed of [true, false]) {
+    const f = await setup(), session = await f.session()
+    const original = f.atomicStore.compareAndSet
+    let writes = 0
+    f.atomicStore.compareAndSet = async (...args) => {
+      if (!args[0].startsWith('mobile:session:')) return original(...args)
+      writes++
+      if (committed) assert.equal(await original(...args), true)
+      throw new Error('mobile_store_unavailable')
+    }
+    const rotated = f.auth.refresh({ installationId: install, refreshToken: session.refreshToken })
+    if (committed) {
+      assert.equal(await f.auth.verifyAccessToken((await rotated).accessToken), 'u_native')
+      assert.equal(await f.auth.verifyAccessToken(session.accessToken), null)
+    } else {
+      await assert.rejects(rotated, { message: 'mobile_store_unavailable' })
+      assert.equal(await f.auth.verifyAccessToken(session.accessToken), 'u_native')
+    }
+    assert.equal(writes, 1)
+  }
+})
 test('tokens expire and disabled accounts cannot authenticate or refresh', async () => {
   let at = 1794300000000
   const f = await setup({ now: () => at }), session = await f.session()

@@ -79,6 +79,22 @@ function cloudBoardFixture(cloudFetch) {
   }
 }
 
+test('public queue reads the site, machine data and queue in a single storage request', async () => {
+  const calls = []
+  const rows = new Map([
+    ['meta:site', { buildings: [{ code: 'test', name: 'Test' }] }],
+    ['machines:b1', { board: { floors: [{ machines: [{ id: 'm1', dormBuilding: 'test', state: 'idle' }] }] } }],
+    ['queue:b1', [{ id: 'q1', machineId: 'm1', userId: 'u1', nick: '排队用户', at: new Date().toISOString(), durationMin: 30 }]],
+  ])
+  const handle = createBridge(rows, undefined, call => calls.push(call))
+  const response = await handle({ env: storageEnv, request: new Request('https://site.example/api/queue?dorm=test'), waitUntil() {} })
+  assert.equal(response.status, 200)
+  const { queue } = await response.json()
+  assert.equal(queue[0].nick, '排**')
+  assert.equal(queue[0].mine, false)
+  assert.deepEqual(calls, [{ op: 'get_many', keys: ['machines:b1', 'mapping:b1', 'operations:health:b1', 'meta:site', 'queue:b1'] }])
+})
+
 test('Pages accepts the fresh scoped CloudBase board and only forwards the configured credential', async () => {
   const calls = []
   const { request } = cloudBoardFixture(async (url, options) => {

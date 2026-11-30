@@ -83,18 +83,23 @@ async function siteAccess(c, { store, env, checkSuperAdmin, checkAdmin }) {
 }
 
 export async function loadSiteRuntime(store, env = {}, siteConfig = getSiteConfig(store)) {
-  const [site, saved] = await Promise.all([siteConfig, store.get('meta:dingtalk', {})])
-  const runtime = { ...env }
-  for (const [field, key] of Object.entries(CREDENTIALS)) {
-    // 同时读取早期管理配置保存的环境变量名，兼容已有部署。
-    const value = isObject(saved) && own(saved, field) ? saved[field] : isObject(saved) && own(saved, key) ? saved[key] : undefined
-    if (typeof value === 'string') runtime[key] = value
-  }
+  const [site, runtime] = await Promise.all([siteConfig, loadDingTalkRuntime(store, env)])
   if (site.schoolId) {
     let payload = {}
     try { payload = typeof env.HAIER_PAYLOAD === 'string' ? JSON.parse(env.HAIER_PAYLOAD || '{}') : env.HAIER_PAYLOAD || {} } catch { /* 管理设置替换非法旧JSON */ }
     runtime.HAIER_PAYLOAD = JSON.stringify({ ...(isObject(payload) ? payload : {}), schoolId: site.schoolId })
     runtime.HAIER_SCHOOL_ID = site.schoolId
+  }
+  return runtime
+}
+
+export async function loadDingTalkRuntime(store, env = {}) {
+  const saved = await store.get('meta:dingtalk', {})
+  const runtime = { ...env }
+  for (const [field, key] of Object.entries(CREDENTIALS)) {
+    // 同时读取早期管理配置保存的环境变量名，兼容已有部署。
+    const value = isObject(saved) && own(saved, field) ? saved[field] : isObject(saved) && own(saved, key) ? saved[key] : undefined
+    if (typeof value === 'string') runtime[key] = value
   }
   return runtime
 }

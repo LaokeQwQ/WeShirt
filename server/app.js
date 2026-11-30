@@ -36,7 +36,7 @@ import { registerTelemetryRoutes } from './telemetry.js'
 import { registerClientPushTestRoute } from './client-push-test.js'
 import { registerAnnouncementRoutes } from './announcements.js'
 import { registerAssistantRoutes, pruneAssistantStorage } from './assistant.js'
-import { registerSiteRoutes,checkSiteAdmin,getSiteConfig,loadSiteRuntime } from './site.js'
+import { registerSiteRoutes,checkSiteAdmin,getSiteConfig,loadSiteRuntime,loadDingTalkRuntime } from './site.js'
 import { upstreamQueryFailure } from '../packages/core/upstream-query.js'
 import { registerSocialRoutes } from './social.js'
 import { registerOperationsRoutes } from './operations.js'
@@ -1121,10 +1121,11 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
   const isBoardRead = c => isRead(c) && c.req.path === '/api/machines'
   const isOccupancyRead = c => isRead(c) && c.req.path === '/api/occupancy'
   const isTaskRead = c => isRead(c) && c.req.path === '/api/tasks'
+  const isQueueRead = c => isRead(c) && c.req.path === '/api/queue'
   const isPermissionRead = c => isRead(c) && c.req.path === '/api/user/permissions'
   const isPrivateBatchRead = c => isTaskRead(c) || isPermissionRead(c)
   const isCommunityRead = c => isRead(c) && c.req.path.startsWith('/api/messages')
-  const requestReadStore = c => isPickupRequest(c) || isPrivateBatchRead(c) || isBoardRead(c) || isOccupancyRead(c) || isCommunityRead(c) ? communitySnapshot(c,store).store : store
+  const requestReadStore = c => isPickupRequest(c) || isPrivateBatchRead(c) || isBoardRead(c) || isOccupancyRead(c) || isQueueRead(c) || isCommunityRead(c) ? communitySnapshot(c,store).store : store
   const authenticateRequest = async c => {
     const prepared = c.get('preparedReadUser')
     if (prepared) return prepared
@@ -1162,9 +1163,9 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
   })
   const isHighest = async (c) => !c.get('temporaryAdminAccess') && (await checkSuperAdmin(c, env) || (await getUserIdentity(store, await bearerUser(c, env))).role === 'super')
   const baseEnv={...env}
-  // These handlers use deployment configuration or read the site themselves.
-  // They do not depend on mutable machine settings or web DingTalk credentials.
-  const staticRuntimeReads = new Set(['/api/health', '/api/site', '/api/mobile/config', '/api/auth/me', '/api/user/permissions', '/api/assistant/history'])
+  // These handlers load the specific runtime settings they need.
+  const staticRuntimeReads = new Set(['/api/health', '/api/site', '/api/mobile/config', '/api/auth/me', '/api/user/permissions', '/api/assistant/history', '/api/queue', '/api/dingtalk/login-url', '/api/dingtalk/oauth-callback'])
+  const webAuthWrites = new Set(['/api/auth', '/api/auth/claim', '/api/auth/logout'])
   const nativeAuthWrites = new Set(['/api/mobile/auth/challenge', '/api/mobile/auth/exchange', '/api/mobile/auth/refresh', '/api/mobile/auth/logout'])
   const boardEntries = building => [
     [`machines:${building}`, null], ['meta:sync', {}], [`faults:${building}`, {}],
@@ -1241,7 +1242,7 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
     const { method, path } = c.req
     const read = method === 'GET' || method === 'HEAD'
     if (isPickupRequest(c) || isTaskRead(c) || isBoardRead(c) || isOccupancyRead(c) || isCommunityRead(c) || (read && staticRuntimeReads.has(path)) ||
-        (method === 'POST' && nativeAuthWrites.has(path)) ||
+        (method === 'POST' && (nativeAuthWrites.has(path) || webAuthWrites.has(path))) ||
         ((read || method === 'PUT') && /^\/api\/mobile\/installations\/[^/]+$/.test(path))) return next()
     const site = getSiteConfig(store)
     const [snapshot, runtime] = await Promise.all([site, loadSiteRuntime(store, baseEnv, site)])
@@ -1393,6 +1394,7 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
       // Retain failures too: a timeout may already have consumed the one-use
       // upstream code, so refreshing must start a new authorization instead.
       await store.put(key,nextRows)
+      c.set('oauthLoginDevice',rec.d)
       await next()
       const location=c.res.headers.get('location')
       if(location){
@@ -1735,17 +1737,19 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
 
       // 签名票据也需要持久记录其一次性 nonce；兼容旧格式 claim:<code>。
       let userId = ''
+      let user = null
       try {
-        const authMod = await import('../packages/core/auth.js')
-        const t = await authMod.verifyTicket(code, env.AUTH_SECRET)
+        const { verifyTicket } = await import('../packages/core/auth.js')
+        const t = await verifyTicket(code, baseEnv.AUTH_SECRET)
         if (t && t.u && t.role==='login_claim') {
-          if(t.role==='login_claim') {
-            if(!t.d || t.d !== body.device || !t.nonce) return apiErr('bad_code','登录设备不匹配，请重新登录',400)
-            const usedKey='usedclaim:'+t.nonce
-            if(await store.get(usedKey,null))return apiErr('bad_code','登录凭证已使用，请重新登录',400)
-            await store.put(usedKey,{exp:t.exp})
-          }
+          if(!t.d || t.d !== body.device || !t.nonce) return apiErr('bad_code','登录设备不匹配，请重新登录',400)
+          const usedKey='usedclaim:'+t.nonce
+          const [used, account] = await readMany(store, [[usedKey, null], [`user:${t.u}`, null]])
+          if (used) return apiErr('bad_code','登录凭证已使用，请重新登录',400)
+          if (!account) return apiErr('not_found', '账号不存在', 404)
+          await store.put(usedKey,{exp:t.exp})
           userId=String(t.u)
+          user=account
         }
       } catch (error) {
         if (error?.code === 'site_store_unavailable') throw error
@@ -1767,7 +1771,7 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
         merged = rec.merged || null
       }
 
-      const user = await store.get(`user:${userId}`, null)
+      user ||= await store.get(`user:${userId}`, null)
       if (!user) return apiErr('not_found', '账号不存在', 404)
       const secret = authSecret(env)
       if (!secret)
@@ -2916,23 +2920,19 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
   // 授权前把 device 写进 state，回调时再把 device 绑到 userId 上。
   app.get('/api/dingtalk/login-url', async (c) => {
     try {
-      const appKey=typeof env.DINGTALK_APP_KEY==='string'?env.DINGTALK_APP_KEY.trim():''
-      if (!appKey || !String(env.DINGTALK_APP_SECRET||'').trim()) return apiErr('not_configured', '钉钉应用未配置', 503)
       const raw = c.req.query('device') || ''
       const device = /^[a-f0-9]{32,128}$/i.test(raw) ? raw.toLowerCase() : ''
       if (!device) return apiErr('bad_param', '缺少设备标识，请重新打开页面')
+      const runtime = await loadDingTalkRuntime(store, baseEnv)
+      const appKey=typeof runtime.DINGTALK_APP_KEY==='string'?runtime.DINGTALK_APP_KEY.trim():''
+      if (!appKey || !String(runtime.DINGTALK_APP_SECRET||'').trim()) return apiErr('not_configured', '钉钉应用未配置', 503)
 
-      // state 用**签名票据**，不写 KV：KV 是最终一致的，刚写的 state 回调时可能读不到，
-      // 表现出来就是「偶尔登录失败」。签名票据服务端自己就能验，跟存储无关。
+      // state 是签名票据，回调可直接验证。旧格式仍由回调中间件兼容。
       const authMod = await import('../packages/core/auth.js')
       const state = await authMod.issueTicket(
         { role:'login_state', d: device, nonce: randomKey(20), exp: Date.now() + 10 * 60 * 1000 },
-        env.AUTH_SECRET
+        baseEnv.AUTH_SECRET
       )
-      // 兼容老客户端：仍然留一条 KV 记录（不依赖它）
-      await store
-        .put(`oauthstate:${state}`, { device, expAt: new Date(Date.now() + 10 * 60 * 1000).toISOString() })
-        .catch(() => {})
 
       const origin = new URL(c.req.url).origin
       const redirect = `${origin}/api/dingtalk/oauth-callback`
@@ -2945,6 +2945,7 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
         `&state=${encodeURIComponent(state)}`
       return json({ url })
     } catch (e) {
+      if (e?.code === 'site_store_unavailable') throw e
       return apiErr('internal', '服务暂时不可用，请稍后重试', 500)
     }
   })
@@ -2959,13 +2960,13 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
     // 只能靠猜。现在每个分支都带 reason，管理端能直接查。
     const back = async (flag,diagnostic={}) => {
       const eventId=c.get('eventId'),status=Number.isInteger(diagnostic.status)?diagnostic.status:flag==='state_processing'?409:400
-      await audit(store, {
+      await persistAudit(c, audit(store, {
         type: 'auth',
         action: '登录失败',
         level: 'warn',
         target: 'dingtalk',
         detail: { reason: flag,eventId,status,...(Number.isInteger(diagnostic.upstreamStatus)?{upstreamStatus:diagnostic.upstreamStatus}:{}),...(diagnostic.category?{category:diagnostic.category}:{}),...(diagnostic.requestId?{requestId:diagnostic.requestId}:{}) },
-      })
+      }).catch(() => {}))
       c.header('Cache-Control','no-store')
       return c.redirect(`${origin}/#/login?e=${encodeURIComponent(flag)}&eventId=${encodeURIComponent(eventId)}&status=${status}`)
     }
@@ -2975,21 +2976,14 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
       if (!code || !state || code.length>2048 || state.length>2048) return back('missing')
       if(c.get('oauthReplayError'))return back(c.get('oauthReplayError'))
 
-      // state 里带的是 device（不是 userId）——登录前还没有用户
-      // 先按签名票据验（不依赖 KV 一致性）；验不过再回退查老格式的 KV 记录。
-      const authMod = await import('../packages/core/auth.js')
-      let rec = await authMod.verifyTicket(state, env.AUTH_SECRET).catch(() => null)
-      rec = rec?.role==='login_state' && /^[a-f0-9]{32,128}$/i.test(rec.d||'') ? {device:rec.d} : null
-      if ((!rec || !rec.device) && /^[a-z0-9]{16,80}$/i.test(state)) {
-        const kvRec = await store.get(`oauthstate:${state}`, null).catch(() => null)
-        if (kvRec && /^[a-f0-9]{32,128}$/i.test(kvRec.device||'') && new Date(kvRec.expAt).getTime() >= Date.now()) rec = kvRec
-      }
-      if (!rec || !rec.device) return back('state_invalid')
-      const deleteState = store.del(`oauthstate:${state}`).catch(() => {})
+      const device = c.get('oauthLoginDevice')
+      if (!device) return back('state_invalid')
+      const deleteState = /^[a-z0-9]{16,80}$/i.test(state) ? store.del(`oauthstate:${state}`).catch(() => {}) : null
 
       const dingMod = await import('../packages/core/dingtalk.js').catch(() => null)
       if (!dingMod || typeof dingMod.createDingTalk !== 'function') return back('module')
-      const dt = dingMod.createDingTalk(env)
+      const runtime = await loadDingTalkRuntime(store, baseEnv)
+      const dt = dingMod.createDingTalk(runtime)
 
       const t = await dt.exchangeUserCode(code)
       if (!t.ok) {
@@ -3092,15 +3086,16 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
         store.put(`userByDing:${dingUserId}`, user.id),
         me.unionId ? store.put(`userByUnionId:${me.unionId}`, user.id) : Promise.resolve(),
         // 设备密钥绑定：以后同一台设备打开自动登录，不用再点授权
-        store.put(`userByDevice:${rec.device}`, user.id),
+        store.put(`userByDevice:${device}`, user.id),
       ])
 
       // 一次性取回码：**签名票据**，不落 KV。
       // 落 KV 的话，回调刚写完、浏览器立刻来换，可能因为最终一致读到 null，
       // 用户看到的就是「登录失败」。票据自带签名和过期时间，服务端算一下就行。
-      const claim = await authMod.issueTicket(
-        { role:'login_claim', u: user.id, d: rec.device, nonce: randomKey(20), exp: Date.now() + 5 * 60 * 1000 },
-        env.AUTH_SECRET
+      const { issueTicket } = await import('../packages/core/auth.js')
+      const claim = await issueTicket(
+        { role:'login_claim', u: user.id, d: device, nonce: randomKey(20), exp: Date.now() + 5 * 60 * 1000 },
+        baseEnv.AUTH_SECRET
       )
 
       // 登录审计：谁、从哪个钉钉号、新用户还是老用户、用了什么匹配方式

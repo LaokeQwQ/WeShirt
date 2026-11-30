@@ -5,6 +5,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createApp } from '../server/app.js'
 import { createMemoryStore } from '../packages/core/store.js'
+import { verifyTicket } from '../packages/core/auth.js'
 
 const SECRET = 's'.repeat(32)
 const DEVICE_A = 'a'.repeat(32)
@@ -127,9 +128,11 @@ test('login-url 需要 device 且不要求登录态', async () => {
   assert.match(j2.url, /client_id=dingkey/)
 
   const state = decodeURIComponent(j2.url.match(/state=([^&]+)/)[1])
-  const rec = await store.get(`oauthstate:${state}`, null)
-  assert.equal(rec.device, DEVICE_A)
-  assert.ok(!('userId' in rec), 'state 里不该再有 userId（登录前没有用户）')
+  const rec = await verifyTicket(state, SECRET)
+  assert.equal(rec.d, DEVICE_A)
+  assert.equal(rec.role, 'login_state')
+  assert.ok(!('userId' in rec) && !('u' in rec), 'state 里不该再有 userId（登录前没有用户）')
+  assert.equal(await store.get(`oauthstate:${state}`, null), null)
 })
 
 test('login-url 的 device 必须合法，user id 冒充不了', async () => {

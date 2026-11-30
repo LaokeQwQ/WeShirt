@@ -6,7 +6,7 @@ import { readAssistantEvents } from '../frontend/src/assistantStream.js'
 
 async function frontend(fetch, track = () => {}) {
   const source = await readFile(new URL('../frontend/src/api.js', import.meta.url), 'utf8')
-  const map = new Map([['ws_token', 'initial-user-token']])
+  const map = new Map([['ws_token', 'initial-user-token'], ['ws_device', 'a'.repeat(32)]])
   const localStorage = { getItem: (key) => map.get(key) || null, setItem: (key, value) => map.set(key, String(value)), removeItem: (key) => map.delete(key) }
   const body = source.replace(/^import[^\n]*\n/gm, '').replace(/import\.meta\.env\.VITE_API_BASE/g, "''").replace(/import\.meta\.env\.DEV/g, 'false').replace(/^export\s+(?=(?:async\s+)?function|const)/gm, '').replace(/^export\s*\{[^}]*\}\s*;?/gm, '')
   return new Function('fetch', 'localStorage', 'createSingleFlight', 'readAssistantEvents', 'track', 'getTelemetryContext', body + '\nreturn { api, claimCode, startDingLogin, setToken, onNeedLogin, streamAssistantChat, NEED_LOGIN }')(fetch, localStorage, createSingleFlight, readAssistantEvents, track, () => ({}))

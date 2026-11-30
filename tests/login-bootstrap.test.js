@@ -11,12 +11,12 @@ const sources=Object.fromEntries(await Promise.all(['api','main','stores/user'].
 const device='a'.repeat(32),secret='synthetic-bootstrap-auth-secret-32'
 const strip=source=>source.replace(/^import[^\n]*\n/gm,'').replace(/^export /gm,'').replace(/^\{ BASE \}\s*;?/gm,'')
 
-async function fixture({hash='#/',storedToken='',storedProfile=null,bindDevice=true,serviceWorker=false,documentState='loading'}={}){
+async function fixture({hash='#/',storedToken='',storedProfile=null,storedDevice=true,bindDevice=true,serviceWorker=false,documentState='loading'}={}){
   const memory=createMemoryStore()
   await memory.put('user:alice',{id:'alice',nick:'已保存昵称',dormBuilding:'guiyuan',notifyOn:false})
   if(bindDevice)await memory.put('userByDevice:'+device,'alice')
   const app=createApp({store:memory,env:{AUTH_SECRET:secret}}),requests=[]
-  const values=new Map([['ws_device',device]])
+  const values=new Map(storedDevice?[['ws_device',device]]:[])
   if(storedToken)values.set('ws_token',storedToken)
   if(storedProfile)values.set('ws_profile',JSON.stringify(storedProfile))
   const localStorage={getItem:key=>values.get(key)??null,setItem:(key,value)=>values.set(key,String(value)),removeItem:key=>values.delete(key)}
@@ -87,6 +87,24 @@ test('device-only protected-page startup sends the real device and restores befo
   assert.deepEqual(f.requests.filter(r=>r.path==='/api/auth').map(r=>r.body),[{device}])
   assert.equal(f.firstNavigation.path,'/settings');assert.equal(f.firstNavigation.loggedIn,true)
   assert.equal(f.user.ready,true);assert.equal(f.user.user.id,'alice')
+})
+
+test('a fresh browser skips device restoration before opening DingTalk login',async()=>{
+  const f=await fixture({hash:'#/settings',storedDevice:false})
+  await f.main.boot()
+  assert.deepEqual(f.requests,[])
+  assert.equal(f.localStorage.getItem('ws_device'),null)
+  assert.equal(f.user.ready,true)
+  assert.equal(f.user.isLoggedIn,false)
+})
+
+test('a failed callback checks the bound device once before showing its error',async()=>{
+  const f=await fixture({bindDevice:false,hash:'#/login?k='+'x'.repeat(40)+'&to=%2Ftask'})
+  await f.main.boot()
+  assert.deepEqual(f.requests.map(r=>r.path),['/api/auth/claim','/api/auth'])
+  assert.equal(f.mounted.ready,true)
+  assert.equal(f.mounted.loggedIn,false)
+  assert.match(f.location.hash,/#\/login\?e=claim_failed&to=%2Ftask/)
 })
 
 test('ensureAuth restores a bound device and a public unbound-device bootstrap stays silent',async()=>{
