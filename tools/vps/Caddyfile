@@ -1,0 +1,7 @@
+{$WESHIRT_DOMAIN} {
+	@assets not path /api /api/* /channel /updates/android/*.apk
+	encode @assets zstd gzip
+	@download path /download
+	redir @download /download/ 308
+	reverse_proxy app:9000
+}
