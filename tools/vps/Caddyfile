@@ -3,7 +3,5 @@
 	encode @assets zstd gzip
 	@download path /download
 	redir @download /download/ 308
-	reverse_proxy app:9000 {
-		flush_interval -1
-	}
+	reverse_proxy app:9000
 }
