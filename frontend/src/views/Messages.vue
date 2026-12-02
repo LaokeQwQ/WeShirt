@@ -2,10 +2,10 @@
   <div class="page messages" :class="{ 'has-channel': currentChannel }">
     <van-nav-bar :title="machineId ? selectedMachine ? machineName(selectedMachine) + ' · 留言' : '机器留言' : currentChannel?.name || '留言板'" :left-text="channelCode ? '频道' : ''" :left-arrow="Boolean(channelCode)" @click-left="openDirectory">
       <template v-if="currentChannel && !machineId" #title><button class="channel-title" type="button" :disabled="!currentChannel.permissions?.canManageAvatar" @click="avatarInput?.click()"><ChannelAvatar :code="currentChannel.code" :src="currentChannel.avatarData" />{{ currentChannel.name }}</button></template>
-      <template #right><button class="text-button" :disabled="loading || channelsLoading" @click="refresh">刷新</button></template>
     </van-nav-bar>
 
-    <section v-if="!channelCode" class="channel-directory" aria-label="留言频道">
+    <van-pull-refresh v-if="!channelCode" v-model="refreshing" @refresh="refresh">
+    <section class="channel-directory" aria-label="留言频道">
       <h1>选择留言频道</h1>
       <p class="directory-hint">公共频道面向全校，楼栋频道方便邻里交流。</p>
       <p v-if="!channelsLoaded && (channelsLoading || !channelsError)" class="directory-status" role="status">正在读取频道与最新消息…</p>
@@ -18,6 +18,7 @@
       <p v-if="channelsError" class="directory-error" role="alert">{{ channelsError }}<button type="button" class="text-button" :disabled="channelsLoading" @click="refresh">重试</button></p>
       <p class="directory-footnote">浏览其他频道不会更改你的住宿楼绑定。</p>
     </section>
+    </van-pull-refresh>
 
     <template v-else-if="currentChannel">
       <div class="chat-topline"><span>{{ transportState === 'connected' ? '消息实时更新' : '消息自动更新' }}</span><span>长按头像@，长按消息回复或举报</span></div>

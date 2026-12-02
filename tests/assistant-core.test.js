@@ -93,7 +93,7 @@ test('machine tool keeps overdue running states and exposes a confirmation label
   }
 })
 
-test('all provider protocols receive the zero-countdown instruction outside personal prompt text', async () => {
+test('all provider protocols receive the zero-countdown instruction in the fixed system prompt', async () => {
   for (const protocol of ['responses', 'chat-completions', 'anthropic']) {
     let sent
     await callAssistant({ config: { ...config, protocol, endpoint: `https://example.com/v1/${protocol === 'responses' ? 'responses' : protocol === 'chat-completions' ? 'chat/completions' : 'messages'}` }, input: '还有多久', prompt: '请简单回答', getStatus: async () => ({}), fetchImpl: async (_, options) => {
@@ -104,7 +104,7 @@ test('all provider protocols receive the zero-countdown instruction outside pers
     const instructions = protocol === 'responses' ? sent.instructions : protocol === 'chat-completions' ? sent.messages[0].content : sent.system
     assert.ok(instructions.includes('倒计时归零不代表设备结束'))
     assert.ok(instructions.includes('不得显示“0分钟”或称机器已结束、已空闲'))
-    assert.ok(instructions.indexOf('倒计时归零不代表设备结束') < instructions.indexOf('<prompt>'))
+    assert.doesNotMatch(instructions, /请简单回答/)
   }
 })
 
@@ -130,7 +130,7 @@ test('tool call rounds bounded, unexpected write tools/foreign building args ref
     assert.equal(tools, 0)
   }
   let requests = 0, tools = 0
-  await assert.rejects(callAssistant({ config, input: 'hi', getStatus: async () => { tools++; return {} }, fetchImpl: async () => { requests++; return callResponse() } }), { code: 'tool_limit' })
+  await assert.rejects(callAssistant({ config, input: 'hi', getStatus: async () => { tools++; return {} }, fetchImpl: async () => { requests++; return callResponse() } }), { code: 'upstream_format', status: 502 })
   assert.equal(requests, 3)
   assert.equal(tools, 2)
 })

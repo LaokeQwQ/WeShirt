@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { parse, compileScript, compileTemplate } from '@vue/compiler-sfc'
 
-for (const file of ['frontend/src/views/Assistant.vue', 'frontend/src/components/AdminAI.vue']) {
+for (const file of ['frontend/src/views/Assistant.vue', 'frontend/src/components/AdminAI.vue', 'frontend/src/components/McpTokenSettings.vue', 'frontend/src/components/AssistantMemorySettings.vue']) {
   test(file + ' compiles its script and accessible template', async () => {
     const source = await readFile(new URL('../' + file, import.meta.url), 'utf8')
     const { descriptor, errors } = parse(source, { filename: file })

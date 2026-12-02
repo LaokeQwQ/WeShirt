@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
-import { ref, computed, watch } from 'vue'
+import { ref, reactive, computed, watch } from 'vue'
 import { parse, compileScript, compileTemplate } from '@vue/compiler-sfc'
 const userSource = await readFile(new URL('../frontend/src/stores/user.js', import.meta.url), 'utf8')
 const settingsSource = await readFile(new URL('../frontend/src/views/Settings.vue', import.meta.url), 'utf8')
@@ -83,7 +83,7 @@ test('切换账号或退出后忽略旧账号资料响应，暂不可读时保�
 function settingsHarness() {
   const mounted = [], pending = deferred()
   const userStore = { user: { ...userA }, me: () => pending.promise }
-  const bindings = { ref, computed, watch, onMounted: (callback) => mounted.push(callback), onUnmounted() {}, useRouter: () => ({}), useRoute: () => ({ query: {} }), useUserStore: () => userStore, useDormStore: () => ({ code: 'guiyuan' }), navigator: { doNotTrack: '1' }, telemetryEnabled: () => false, setTelemetryEnabled() {}, api: async () => ({}), showToast() {}, showConfirmDialog: async () => {}, NEED_LOGIN: 'NEED_LOGIN' }
+  const bindings = { ref, reactive, computed, watch, onMounted: (callback) => mounted.push(callback), onUnmounted() {}, useRouter: () => ({}), useRoute: () => ({ query: {} }), useUserStore: () => userStore, useDormStore: () => ({ code: 'guiyuan' }), navigator: { doNotTrack: '1' }, telemetryEnabled: () => false, setTelemetryEnabled() {}, api: async () => ({}), showToast() {}, showConfirmDialog: async () => {}, NEED_LOGIN: 'NEED_LOGIN' }
   const script = settingsSource.match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import[^\n]*\n/gm, '')
   const panel = new Function(...Object.keys(bindings), script + '\nreturn ({nick,avatarUrl,notifyOn,notifyLead})')(...Object.values(bindings))
   return { panel, pending, hydrate: mounted.at(-1) }

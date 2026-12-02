@@ -4,7 +4,7 @@
       <template #title><button class="dorm-switch" @click="dorm.showPicker = true">{{ dorm.name || '选择住宿楼' }} ▾</button></template>
       <template #right>
         <div class="nav-actions">
-          <span v-if="dorm.code === 'guiyuan'" class="room-btn" @click="goRoom">3D</span>
+          <button v-if="roomLayout(dorm.code)" type="button" class="room-btn" @click="goRoom">3D</button>
           <van-icon name="tv-o" size="20" @click="goDisplay" />
         </div>
       </template>
@@ -59,6 +59,7 @@ import { platformNow } from '../platformClock'
 import FloorTabs from '../components/FloorTabs.vue'
 import MachineCard from '../components/MachineCard.vue'
 import { machineSlot } from '../machineSlot'
+import { roomLayout } from '../room/layouts'
 
 const router = useRouter()
 const dorm = useDormStore()

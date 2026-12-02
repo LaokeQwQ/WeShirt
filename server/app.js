@@ -738,10 +738,31 @@ async function runSyncOnce(env, store, opts = {}) {
     const previousSnapshot = await store.get(`machines:${buildingId}`,null)
     const previousBoard = previousSnapshot?.board
     const previousMachines = new Map((previousBoard?.floors || []).flatMap(f=>f.machines).map(machine=>[String(machine.id),machine]))
+    const earlyIdleAt = Object.create(null)
     for (const machine of board.floors.flatMap(f=>f.machines)) {
-      const prior = previousMachines.get(String(machine.id))
+      const id = String(machine.id)
+      const prior = previousMachines.get(id)
       if (machine.state !== 'idle' || !prior) continue
       if (['occupied','abnormal','busy'].includes(prior.upstreamState || prior.state) && prior.availabilitySource !== 'user_report') {
+        const observed = Date.parse(board.updatedAt)
+        const platformEnd = Date.parse(prior.platformFinishAt || (!prior.estimated ? prior.finishAt : '') || '')
+        const adjustedEnd = Number.isFinite(platformEnd) ? Date.parse(prior.finishAt || '') : NaN
+        const previousEnd = Number.isFinite(adjustedEnd) ? adjustedEnd : platformEnd
+        const firstIdleAt = previousSnapshot.earlyIdleAt?.[id] || board.updatedAt
+        const lastCycle = previousSnapshot.cycleEvidence?.[id]
+        const currentCycle = cycleEvidence[id]
+        const sameCycle = !currentCycle.platformCycleKey || !lastCycle?.platformCycleKey || currentCycle.platformCycleKey === lastCycle.platformCycleKey
+        // Keep the confirmed countdown through transient idle reports. A machine
+        // can also stop early, so persistent idle can supersede the old timer.
+        if (sameCycle && previousEnd > observed && observed - Date.parse(firstIdleAt) < 3 * 60_000) {
+          machine.state = prior.upstreamState || prior.state
+          machine.upstreamState = machine.state
+          machine.finishAt = new Date(platformEnd).toISOString()
+          machine.leftMin = Math.ceil((previousEnd - observed) / 60_000)
+          cycleEvidence[id] = { ...lastCycle, ...currentCycle }
+          earlyIdleAt[id] = firstIdleAt
+          continue
+        }
         machine.platformCompletionConfirmed = true
         machine.platformCompletionAt = board.updatedAt
       } else if (prior.platformCompletionConfirmed) {
@@ -756,7 +777,7 @@ async function runSyncOnce(env, store, opts = {}) {
       stage = 'snapshot_write'
       await recordLaundryCycleObservations(store, buildingId, projected, previousBoard, cycleEvidence, previousSnapshot?.cycleEvidence)
       out.events = machinesMod.diffEvents(previousBoard?.floors?.flatMap(f => f.machines) || [], projected.floors.flatMap(f => f.machines)) || []
-      const snapshot = { board: projected, rawUpdatedAt: nowISO(), cycleEvidence }
+      const snapshot = { board: projected, rawUpdatedAt: nowISO(), cycleEvidence, earlyIdleAt }
       let mirror
       if (cloudBoard) {
         const mapping = savedMapping?.mapping || {}

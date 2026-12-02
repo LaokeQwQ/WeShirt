@@ -41,7 +41,9 @@
     </van-cell-group>
 
     <!-- 通知 -->
-    <van-cell-group inset title="通知">
+    <details class="settings-section" @toggle="setSection('notifications', $event)">
+      <summary>通知</summary>
+    <van-cell-group v-if="openedSections.notifications" class="settings-section-body">
       <van-cell title="接收开屏公告" label="关闭后不再弹出公告"><template #value><van-switch :model-value="announcementsOn" :loading="announcementSaving" @update:model-value="setAnnouncements" /></template></van-cell>
       <van-cell title="Web Push 订阅">
         <template #value>
@@ -93,30 +95,51 @@
         <van-button v-if="testResult.action === 'subscribe'" size="small" :loading="pushLoading" @click="subscribePush">开启通知</van-button>
       </div>
     </van-cell-group>
+    </details>
 
-    <van-cell-group inset title="隐私" class="privacy-group">
+    <details class="settings-section" @toggle="setSection('privacy', $event)">
+      <summary>隐私</summary>
+    <van-cell-group v-if="openedSections.privacy" class="settings-section-body privacy-group">
       <van-cell title="匿名性能数据" label="收集页面耗时、错误类别和3D性能，保留14天；不含身份和消息"><template #value><van-switch :model-value="telemetryOn" :disabled="dnt" @update:model-value="setTelemetry" /></template></van-cell>
     </van-cell-group>
+    </details>
 
-    <FavoriteSettings />
+    <details class="settings-section" @toggle="setSection('favorites', $event)">
+      <summary>常用机器与洗衣时段提醒</summary>
+      <FavoriteSettings v-if="openedSections.favorites" />
+    </details>
 
-    <van-cell-group inset title="朋友与代取" class="collaboration-group">
+    <details class="settings-section" @toggle="setSection('friends', $event)">
+      <summary>朋友与代取</summary>
+    <van-cell-group v-if="openedSections.friends" class="settings-section-body collaboration-group">
       <van-cell title="朋友与代取" label="添加好友、私聊和请求代取衣物" is-link to="/social" class="settings-destination settings-social">
         <template #icon><van-icon name="friends-o" class="destination-icon" /></template>
       </van-cell>
-      <van-cell title="洗衣助手" label="问机器状态，管理自己的洗衣偏好" is-link to="/assistant" class="settings-destination settings-assistant">
+    </van-cell-group>
+    </details>
+
+    <details v-if="userStore.ready && userStore.isLoggedIn" class="settings-section" @toggle="setSection('assistant', $event)">
+      <summary>AI 助手</summary>
+    <van-cell-group v-if="openedSections.assistant" class="settings-section-body assistant-settings-group">
+      <van-cell title="洗衣助手" label="问机器状态，查看洗衣记录" is-link to="/assistant" class="settings-destination settings-assistant">
         <template #icon><van-icon name="chat-o" class="destination-icon" /></template>
       </van-cell>
+      <AssistantMemorySettings :key="userStore.token" />
+      <McpTokenSettings :key="'mcp-' + userStore.token" />
     </van-cell-group>
+    </details>
 
-    <van-cell-group v-if="adminVisible" inset title="管理"><van-cell title="管理员后台" is-link @click="goAdmin" /></van-cell-group>
+    <details v-if="adminVisible" class="settings-section" @toggle="setSection('admin', $event)">
+      <summary>管理</summary>
+      <van-cell-group v-if="openedSections.admin" class="settings-section-body"><van-cell title="管理员后台" is-link @click="goAdmin" /></van-cell-group>
+    </details>
     <AboutDonation />
     <van-action-sheet v-model:show="showAvatarActions" title="更换头像" :actions="avatarActions" cancel-text="取消" close-on-click-action @select="selectAvatarAction" />
   </div>
 </template>
 
 <script setup>
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { showToast, showConfirmDialog } from 'vant'
 import { api, NEED_LOGIN } from '../api'
@@ -125,6 +148,8 @@ import { useDormStore } from '../stores/dorm'
 import Avatar from '../components/Avatar.vue'
 import AboutDonation from '../components/AboutDonation.vue'
 import FavoriteSettings from '../components/FavoriteSettings.vue'
+import AssistantMemorySettings from '../components/AssistantMemorySettings.vue'
+import McpTokenSettings from '../components/McpTokenSettings.vue'
 import { findBannedWord } from '../nick'
 import { telemetryEnabled, setTelemetryEnabled } from '../telemetry'
 import { randomNickExcept } from '../../../packages/core/profile.js'
@@ -135,6 +160,8 @@ const route = useRoute()
 const userStore = useUserStore()
 const dorm = useDormStore()
 const user = computed(() => userStore.user)
+const openedSections = reactive({})
+function setSection(section, event) { openedSections[section] = event.currentTarget.open }
 let disposed = false
 const adminVisible = ref(false)
 let permissionsGeneration = 0
@@ -503,6 +530,40 @@ onMounted(async () => {
 </script>
 
 <style scoped>
+.settings-section {
+  margin: 12px var(--van-cell-group-inset-padding, 16px);
+  border: 1px solid var(--border);
+  border-radius: var(--van-cell-group-inset-radius, 8px);
+  background: var(--bg-card);
+  overflow: hidden;
+}
+.settings-section > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 48px;
+  padding: 10px 15px;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+}
+.settings-section > summary::-webkit-details-marker { display: none; }
+.settings-section > summary::after {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin-right: 2px;
+  border-right: 1.5px solid var(--text-dim);
+  border-bottom: 1.5px solid var(--text-dim);
+  content: '';
+  transform: rotate(45deg) translate(-2px, -2px);
+}
+.settings-section[open] > summary::after { transform: rotate(225deg) translate(-2px, -2px); }
+.settings-section > summary:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+.settings-section[open] > summary { border-bottom: 1px solid var(--border); }
 .profile {
   padding: 16px;
   border-bottom: 1px solid var(--border);

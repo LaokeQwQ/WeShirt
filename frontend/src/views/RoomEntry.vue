@@ -25,6 +25,7 @@ import { createRoomLoadSession, isEmbeddedRoomBrowser } from '../room/compatibil
 import { reportClientError } from '../telemetry'
 import { useDormStore } from '../stores/dorm'
 import { loadBoard } from '../boardQuery'
+import { roomLayout } from '../room/layouts'
 
 const room = shallowRef(null), failure = ref(''), eventId = ref(''), attempt = ref(0)
 const dorm = useDormStore()
@@ -57,9 +58,10 @@ onErrorCaptured((error) => {
   return false
 })
 onMounted(() => {
-  if (dorm.code !== 'guiyuan') return
+  const layout = roomLayout(dorm.code)
+  if (!layout) return
   // Device status can arrive while the separate 3D assets are downloading.
-  void loadBoard({ dorm: dorm.code }).catch(() => {})
+  if (!layout.preview) void loadBoard({ dorm: dorm.code }).catch(() => {})
   retry()
 })
 onUnmounted(() => session.dispose())

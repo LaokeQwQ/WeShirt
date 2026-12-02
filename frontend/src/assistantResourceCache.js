@@ -1,8 +1,8 @@
 import { reactive } from 'vue'
 
-export const ASSISTANT_RESOURCES = ['status', 'history', 'skills', 'memory', 'preferences']
-export const ASSISTANT_WARMUP_RESOURCES = ASSISTANT_RESOURCES.filter(key => key !== 'history')
-const TTL = { status: 15000, history: 15000, skills: 300000, memory: 60000, preferences: 60000 }
+export const ASSISTANT_RESOURCES = ['status', 'history']
+export const ASSISTANT_WARMUP_RESOURCES = ['status']
+const TTL = { status: 15000, history: 15000 }
 const clone = value => value == null ? value : JSON.parse(JSON.stringify(value))
 
 // Memory only: no chat, memory or credentials are written to browser storage.

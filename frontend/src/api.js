@@ -18,7 +18,7 @@ const DEVICE_KEY = 'ws_device'
 const ADMIN_KEY = 'ws_admin_token' // 旧版：存的是原始口令，已废弃，读到就清掉
 const ADMIN_SESSION_KEY = 'ws_admin_session' // 新版：{ session, expAt }
 const WRITES = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
-const NO_IDEMPOTENCY = /^\/api\/(?:auth(?:\/|$)|dingtalk(?:\/|$)|cron(?:\/|$)|telemetry(?:\/|$)|inspections(?:\/|$)|urge\/reveal(?:\/|$))|\/(?:photos?|uploads?)(?:\/|$)/
+const NO_IDEMPOTENCY = /^\/api\/(?:auth(?:\/|$)|dingtalk(?:\/|$)|cron(?:\/|$)|telemetry(?:\/|$)|inspections(?:\/|$)|urge\/reveal(?:\/|$)|assistant\/mcp-token(?:\?|\/?$))|\/(?:photos?|uploads?)(?:\/|$)/
 const newClientEvent = () => 'client_' + crypto.randomUUID().replace(/-/g, '').slice(0, 24)
 const newRequestKey = () => 'req_' + crypto.randomUUID()
 const pendingWrites = new Map()
@@ -257,7 +257,7 @@ export async function streamAssistantChat(body, { signal, onDelta, onReset }) {
     return result
   } catch (problem) {
     if (signal.aborted || token !== sentToken) throw new DOMException('Request aborted', 'AbortError')
-    const error = problem?.eventId ? problem : apiError(timedOut ? '助手回答超时，已停止接收' : '与助手的连接中断，请重试', {
+    const error = problem?.eventId && !timedOut ? problem : apiError(timedOut ? '助手回答超时，已停止接收' : '与助手的连接中断，请重试', {
       code: timedOut ? 'timeout' : 'network_error', eventId,
     })
     status = error.status

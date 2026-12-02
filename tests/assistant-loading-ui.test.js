@@ -14,23 +14,19 @@ function fixture({prepareAssistantPhoto = async () => 'data:image/jpeg;base64,te
  const scope=effectScope(),unmount=[]
  const bindings={ref,reactive,computed,watch,nextTick,onMounted:fn=>fn(),onUnmounted:fn=>unmount.push(fn),useRoute:()=>({query:{}}),useRouter:()=>({}),useUserStore:()=>user,assistantData:data,BASE:'',window:{location:{origin:'https://fixture.invalid'}},document:{addEventListener(){},removeEventListener(){}},ASSISTANT_WARMUP_RESOURCES,createAssistantMic,createAssistantSpeech,prepareAssistantPhoto,assistantRecordingWorkletUrl:'fixture.js',dormBuildingName:()=>'',showToast(){},showConfirmDialog:()=>new Promise(resolve=>confirmations.push(resolve)),api:(path,options)=>new Promise(resolve=>requests.push({path,options,resolve})),streamAssistantChat:(body,options)=>new Promise(resolve=>requests.push({body,options,resolve}))}
  const script=source.match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import[^\n]*\n/gm,'')
- const panel=scope.run(()=>new Function(...Object.keys(bindings),script+'\nreturn {status,memory,messages,savedMessages,showHistory,openHistory,preferences,input,canChat,canSend,attachment,choosePhoto,removePhoto,loadResource,send,clearHistory,pendingResources,failedResources,draftTurn,partialTurn}')(...Object.values(bindings)))
+ const panel=scope.run(()=>new Function(...Object.keys(bindings),script+'\nreturn {status,messages,savedMessages,showHistory,openHistory,input,canChat,canSend,attachment,choosePhoto,removePhoto,loadResource,send,clearHistory,draftTurn,partialTurn}')(...Object.values(bindings)))
  return {panel,user,data,requests,reads,confirmations,dispose(){unmount.forEach(fn=>fn());scope.stop()}}
 }
-test('actual assistant view loads status/memory on entry and only fetches saved history when requested',async()=>{
+test('actual assistant view loads status on entry and only fetches saved history when requested',async()=>{
  const f=fixture();f.data.prefetch();await tick()
  f.reads.find(r=>r.key==='status').resolve({ready:true,dormBuilding:'guiyuan',usage:{dailyRemaining:5}})
- f.reads.find(r=>r.key==='memory').resolve({note:'cold water',enabled:true})
- f.reads.find(r=>r.key==='preferences').reject(new Error('preferences HTTP 503 evt_fixture'))
  await tick()
- assert.equal(f.panel.canChat.value,true);assert.equal(f.panel.memory.value.note,'cold water')
- assert.equal(f.reads.some(row=>row.key==='history'),false)
- assert.deepEqual(f.panel.failedResources.value.map(row=>row.key),['preferences'])
+ assert.equal(f.panel.canChat.value,true)
+ assert.deepEqual(f.reads.map(row=>row.key),['status'])
  assert.deepEqual(f.panel.messages.value,[])
  f.panel.openHistory();await tick()
  assert.equal(f.panel.showHistory.value,true)
  f.reads.find(r=>r.key==='history').resolve({messages:[{role:'user',content:'saved old turn'}]})
- f.reads.find(r=>r.key==='skills').resolve({})
  await tick()
  assert.equal(f.panel.savedMessages.value[0].content,'saved old turn')
  assert.deepEqual(f.panel.messages.value,[])
@@ -43,13 +39,14 @@ test('each open assistant gets a distinct context ID and can send follow-ups in 
    page.panel.input.value=text
    const pending=page.panel.send()
    const sent=page.requests.at(-1)
-   sent.resolve({messages:[{content:text}],usage:{dailyRemaining:4}})
+   sent.resolve({reply:'reply to '+text,messages:[{role:'assistant',content:'cached historical reply',at:'2026-11-22T00:00:00Z'}],usage:{dailyRemaining:4}})
    await pending
    return sent.body.conversationId
  }
  const firstId=await send(f,'first')
  assert.match(firstId,/^[a-f0-9-]{36}$/)
  assert.equal(await send(f,'follow-up'),firstId)
+ assert.deepEqual(f.panel.messages.value.map(row=>row.content),['first','reply to first','follow-up','reply to follow-up'])
  assert.notEqual(await send(second,'new view'),firstId)
  f.dispose();second.dispose()
 })
@@ -81,7 +78,7 @@ test('assistant waits for confirmation to send selected photo with optional text
  const sent=f.panel.send()
  assert.equal(f.requests[0].body.input,'')
  assert.match(f.requests[0].body.photoData,/^data:image\/jpeg;base64,/)
- f.requests[0].resolve({messages:[{content:'已查看照片'}],usage:{dailyRemaining:4}})
+ f.requests[0].resolve({reply:'已查看照片',usage:{dailyRemaining:4}})
  await sent
  assert.equal(f.panel.attachment.value,'')
  assert.equal(f.data.state.history.data,null)
@@ -103,4 +100,39 @@ test('removing or leaving during photo conversion discards delayed results', asy
  await leaving
  assert.equal(f.panel.attachment.value,'')
  assert.equal(f.requests.length,0)
+})
+
+test('account MCP settings load on expansion, reveal a new token once and discard a result after closing', async () => {
+ const path = new URL('../frontend/src/components/McpTokenSettings.vue',import.meta.url)
+ const settings = await readFile(path,'utf8')
+ const settingsScript = settings.match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import[^\n]*\n/gm,'')
+ const requests=[], confirmations=[], unmount=[]
+ const user=reactive({ready:true,isLoggedIn:true,user:{id:'A'},token:'token-A'})
+ const bindings={ ref, computed, watch, onUnmounted:fn=>unmount.push(fn), useUserStore:()=>user, BASE:'', showConfirmDialog:()=>new Promise(resolve=>confirmations.push(resolve)), api:(path,options)=>new Promise(resolve=>requests.push({path,options,resolve})) }
+ const scope=effectScope()
+ const panel=scope.run(()=>new Function(...Object.keys(bindings),settingsScript+'\nreturn {onMcpToggle,issueMcpToken,mcpToken}')(...Object.values(bindings)))
+ assert.equal(requests.length,0)
+ panel.onMcpToggle({currentTarget:{open:true}})
+ assert.equal(requests[0].path,'/api/assistant/mcp-token')
+ requests[0].resolve({issued:false,resetsRemaining:2})
+ await tick()
+ const issued=panel.issueMcpToken()
+ assert.equal(requests[1].options.method,'POST')
+ requests[1].resolve({issued:true,resetsRemaining:2,token:'test-only-generated-value'})
+ await issued
+ assert.equal(panel.mcpToken.value,'test-only-generated-value')
+ panel.onMcpToggle({currentTarget:{open:false}})
+ assert.equal(panel.mcpToken.value,'')
+ panel.onMcpToggle({currentTarget:{open:true}})
+ requests[2].resolve({issued:true,resetsRemaining:2})
+ await tick()
+ const reset=panel.issueMcpToken()
+ confirmations[0]()
+ await tick()
+ assert.equal(requests[3].options.method,'POST')
+ panel.onMcpToggle({currentTarget:{open:false}})
+ requests[3].resolve({issued:true,resetsRemaining:1,token:'late-test-value'})
+ await reset
+ assert.equal(panel.mcpToken.value,'')
+ unmount.forEach(fn=>fn()); scope.stop()
 })

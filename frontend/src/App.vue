@@ -16,7 +16,7 @@
     <ChannelMentions v-if="userStore.ready" />
     <InspectionShortcut v-if="userStore.ready" />
     <div v-if="route.meta.login && !userStore.ready" class="dorm-wait" role="status">正在验证账号，洗衣房状态仍可查看。</div>
-    <router-view v-else-if="route.meta.full || dorm.code" :key="route.meta.login ? privateSession : route.name" />
+    <router-view v-else-if="route.meta.full || dorm.code" :key="route.meta.login ? privateSession : route.name === 'room3d' ? `${route.name}:${dorm.code}` : route.name" />
     <div v-else class="dorm-wait">{{ userStore.ready ? '选择住宿楼，查看身边的机器' : '正在恢复你的偏好…' }}</div>
 
     <van-popup :show="showDormPicker" position="bottom" round :close-on-click-overlay="Boolean(dorm.code)" @update:show="dorm.showPicker = $event">
@@ -60,6 +60,7 @@ import { assistantData } from './assistantData'
 import { communityAccessKey, communityViewCache } from './communityViewCache'
 import { removeDeletedTasks } from './removedTasks'
 import { taskQuery, taskSessionKey } from './taskQuery'
+import { roomLayout } from './room/layouts'
 
 const route = useRoute()
 const router = useRouter()
@@ -85,7 +86,7 @@ async function selectDorm(code) {
 
 watch(() => [userStore.ready, userStore.user?.id, userStore.user?.dormBuilding, userStore.isLoggedIn], () => dorm.reconcile(), { immediate: true })
 watch(() => [dorm.code, route.name], () => {
-  if (dorm.code && dorm.code !== 'guiyuan' && route.name === 'room3d') router.replace('/list')
+  if (dorm.code && !roomLayout(dorm.code) && route.name === 'room3d') router.replace('/list')
 }, { immediate: true })
 
 // 登录页 / 大屏 / 管理页不显示（大屏是公开展示，管理页有自己的口令）

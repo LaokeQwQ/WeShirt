@@ -131,19 +131,23 @@ test('drops partial history and reports a tracked error if the provider disconne
   assert.equal(await store.get('assistant:history:member'), null)
 })
 
-test('stream reports the local tool cap as 422 without replaying the provider request', async () => {
+test('stream reports a provider ignoring the final tool cap as 502 without retrying', async () => {
   let requests = 0
   const tool = { type: 'function_call', name: 'get_machine_status', call_id: 'tool1', arguments: '{"kind":"washer"}' }
-  const { store, request } = await fixture(async () => { requests++; return fragmentedProvider([responses(tool)]) })
+  const { store, request } = await fixture(async (_, options) => {
+    requests++
+    if (requests === 3) assert.equal(JSON.parse(options.body).tool_choice, 'none')
+    return fragmentedProvider([responses(tool)])
+  })
   const response = await request()
   const body = await response.text()
   const eventId = response.headers.get('x-event-id')
-  assert.match(body, /"code":"tool_limit".*"status":422/)
+  assert.match(body, /"code":"upstream_format".*"status":502/)
   assert.equal(requests, 3)
   assert.equal(await store.get('assistant:history:member'), null)
   const audit = (await listEvents(store, { keyword: eventId })).events.find(event => event.action === 'AI 流式回答失败')
-  assert.deepEqual(audit?.detail, { eventId, status: 422, code: 'tool_limit' })
-  assert.equal(audit.level, 'warn')
+  assert.deepEqual(audit?.detail, { eventId, status: 502, code: 'upstream_format', failureCategory: 'provider_response_format', upstreamStatus: 200 })
+  assert.equal(audit.level, 'error')
 })
 
 test('genuine provider failures preserve only fixed diagnostic categories and observed statuses in stream audit', async () => {

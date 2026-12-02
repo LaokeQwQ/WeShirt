@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {currentWebPushTarget} from '../frontend/src/webPushTest.js'
 import {readFile} from 'node:fs/promises'
-import {ref,computed} from 'vue'
+import {ref,reactive,computed} from 'vue'
 
 test('browser notification test uses exactly the current subscription and never requests permission',async()=>{
  let reads=0
@@ -12,7 +12,7 @@ test('browser notification test uses exactly the current subscription and never 
 test('settings sends the current endpoint, preserves trace errors and drops late results after account changes',async()=>{
  const source=await readFile(new URL('../frontend/src/views/Settings.vue',import.meta.url),'utf8'),user={user:{id:'a'},token:'a'},calls=[]
  let target=async()=>({channel:'web',endpoint:'https://push.example/current'}),request=async()=>({ok:true,accepted:true,channel:'web'})
- const bindings={ref,computed,NEED_LOGIN:'NEED_LOGIN',watch(){},onMounted(){},onUnmounted(){},useRouter:()=>({replace(){}}),useRoute:()=>({}),useUserStore:()=>user,useDormStore:()=>({}),telemetryEnabled:()=>false,navigator:{},showToast(){},currentWebPushTarget:()=>target(),api:async(path,options)=>{calls.push({path,options});return request()}}
+ const bindings={ref,reactive,computed,NEED_LOGIN:'NEED_LOGIN',watch(){},onMounted(){},onUnmounted(){},useRouter:()=>({replace(){}}),useRoute:()=>({}),useUserStore:()=>user,useDormStore:()=>({}),telemetryEnabled:()=>false,navigator:{},showToast(){},currentWebPushTarget:()=>target(),api:async(path,options)=>{calls.push({path,options});return request()}}
  const script=source.match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import[^\n]*\n/gm,'')
  const panel=new Function(...Object.keys(bindings),script+'\nreturn {sendTest,testResult,testLoading}')(...Object.values(bindings))
  await panel.sendTest();assert.deepEqual(calls[0].options.body,{channel:'web',endpoint:'https://push.example/current'});assert.equal(panel.testResult.value.accepted,true)

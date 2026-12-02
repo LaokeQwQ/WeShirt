@@ -118,6 +118,39 @@ test('a synced idle edge fixes the old task deadline even if another person imme
   assert.equal(machine.finishAt, iso(T + 47 * M))
 })
 
+test('an early idle sample keeps the 3D board and My Laundry on the same platform countdown', async t => {
+  const { store, get, env } = await fixture(t)
+  const deadline = T + 6 * M
+  await runSync(env, store, { raws: [{ id: 'm', state: 'occupied', finishAt: iso(deadline) }] })
+  for (const time of [deadline - 2 * M, deadline - 30_000]) {
+    t.mock.timers.setTime(time)
+    await runSync(env, store, { raws: [{ id: 'm', state: 'idle' }] })
+    const machine = (await get('/api/machines?dorm=guiyuan')).board.floors[0].machines[0]
+    const task = (await get('/api/tasks')).tasks[0]
+    assert.equal(machine.state, 'occupied')
+    assert.equal(machine.finishAt, iso(deadline))
+    assert.equal(machine.leftMin, Math.ceil((deadline - time) / M))
+    assert.equal(task.leftMin, machine.leftMin)
+    assert.equal(task.completionConfirmed, false)
+  }
+  t.mock.timers.setTime(deadline)
+  await runSync(env, store, { raws: [{ id: 'm', state: 'idle' }] })
+  assert.equal((await get('/api/machines?dorm=guiyuan')).board.floors[0].machines[0].state, 'idle')
+  assert.equal((await get('/api/tasks')).tasks[0].completionConfirmed, true)
+})
+
+test('a sustained idle report can confirm a machine that stopped early', async t => {
+  const { store, get, env } = await fixture(t)
+  await runSync(env, store, { raws: [{ id: 'm', state: 'occupied', finishAt: iso(T + 30 * M) }] })
+  for (let minute = 1; minute <= 4; minute++) {
+    t.mock.timers.setTime(T + minute * M)
+    await runSync(env, store, { raws: [{ id: 'm', state: 'idle' }] })
+    const machine = (await get('/api/machines?dorm=guiyuan')).board.floors[0].machines[0]
+    assert.equal(machine.state, minute < 4 ? 'occupied' : 'idle')
+  }
+  assert.equal((await get('/api/tasks')).tasks[0].completionConfirmed, true)
+})
+
 test('only affirmative cycle evidence separates continuous busy snapshots and a longer same cycle stays attached', async t => {
   const { get, store, env } = await fixture(t)
   const sync = (minutes, orderId, end) => {
@@ -156,6 +189,9 @@ test('a registered six-minute drum clean can remain occupied while the platform 
 
 test('a previous idle edge is not applied to a new drum clean after subsequent idle refreshes', async t => {
   const { store, get, env } = await fixture(t)
+  const entry = await store.get('machines:b1')
+  entry.board.floors[0].machines[0].finishAt = iso(T + M)
+  await store.put('machines:b1', entry)
   t.mock.timers.setTime(T + M)
   await runSync(env, store, { raws: [{ id: 'm', state: 'idle' }] })
   t.mock.timers.setTime(T + 2 * M)
