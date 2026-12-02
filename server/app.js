@@ -665,8 +665,8 @@ export function runSync(env, store, opts = {}) {
 
 async function runSyncOnce(env, store, opts = {}) {
   const nativePush = createMobilePush({store,env,...(opts.mobileAtomicStore?{atomicStore:opts.mobileAtomicStore}:{}) ,...(opts.mobilePushTransports?{transports:opts.mobilePushTransports}:{})})
-  env = await loadSiteRuntime(store,env)
-  env.SITE_BUILDINGS=(await getSiteConfig(store)).buildings
+  const site = getSiteConfig(store)
+  env = { ...await loadSiteRuntime(store, env, site), SITE_BUILDINGS: (await site).buildings }
   configureMachineDocuments(store,{env,atomicStore:opts.mobileAtomicStore || createRemoteMobileAtomicStore(env)})
   const out = { fetched: 0, events: [], notified: 0, error: null }
   const buildingId = env.BUILDING_ID || 'b1'
@@ -735,7 +735,8 @@ async function runSyncOnce(env, store, opts = {}) {
     for (const m of board.floors.flatMap((f)=>f.machines)) m.dormBuilding=resolveMachineDorm(m,savedMapping?.mapping||{},env.SITE_BUILDINGS)
     board.slotMapping = savedMapping?.mapping || {}
     stage = 'time_calibration'
-    const previousBoard = (await store.get(`machines:${buildingId}`,null))?.board
+    const previousSnapshot = await store.get(`machines:${buildingId}`,null)
+    const previousBoard = previousSnapshot?.board
     const previousMachines = new Map((previousBoard?.floors || []).flatMap(f=>f.machines).map(machine=>[String(machine.id),machine]))
     for (const machine of board.floors.flatMap(f=>f.machines)) {
       const prior = previousMachines.get(String(machine.id))
@@ -753,9 +754,8 @@ async function runSyncOnce(env, store, opts = {}) {
     out.fetched = Array.isArray(raws) ? raws.length : 0
     const operations = await runOperations({store,board,env,reviewRequired:true,atomicStore:opts.mobileAtomicStore || createRemoteMobileAtomicStore(env),beforeNotify:async projected=>{
       stage = 'snapshot_write'
-      const prev = await store.get(`machines:${buildingId}`, null)
-      await recordLaundryCycleObservations(store, buildingId, projected, prev?.board, cycleEvidence, prev?.cycleEvidence)
-      out.events = machinesMod.diffEvents(prev?.board?.floors?.flatMap(f => f.machines) || [], projected.floors.flatMap(f => f.machines)) || []
+      await recordLaundryCycleObservations(store, buildingId, projected, previousBoard, cycleEvidence, previousSnapshot?.cycleEvidence)
+      out.events = machinesMod.diffEvents(previousBoard?.floors?.flatMap(f => f.machines) || [], projected.floors.flatMap(f => f.machines)) || []
       const snapshot = { board: projected, rawUpdatedAt: nowISO(), cycleEvidence }
       let mirror
       if (cloudBoard) {
@@ -810,16 +810,16 @@ async function runSyncOnce(env, store, opts = {}) {
     stage = 'reminders'
 
     // 预约与收藏共用新鲜快照；各自保存去重和投递状态，不影响主同步。
+    const catalog = await currentDormCatalog(store, env.SITE_BUILDINGS)
     const notifyUser = async (uid, notice) => {
       const user = await store.get(`user:${uid}`, null)
       if (!user || user.disabled || user.blocked || user.notifyOn === false) return { ok: false, skipped: true }
-      const catalog = await currentDormCatalog(store, env.SITE_BUILDINGS)
       const machine = notice.machineId && nextMachines.find((item) => String(item.id) === String(notice.machineId))
       if (machine ? !isMachineDormEnabled(machine, catalog, savedMapping?.mapping || {})
         : catalog.some((building) => building.code === user.dormBuilding && building.enabled === false)) return { ok: false, skipped: true }
       return notifyCommunityUser(env,store,uid,notice,nativePush)
     }
-    const reminderBoard = { board: enabledMachineBoard(board, await currentDormCatalog(store, env.SITE_BUILDINGS), savedMapping?.mapping || {}), mapping: savedMapping?.mapping || {} }
+    const reminderBoard = { board: enabledMachineBoard(board, catalog, savedMapping?.mapping || {}), mapping: savedMapping?.mapping || {} }
     const reminders = await Promise.allSettled([
       processQueueReminders({ store, board, env, notify: notifyUser,atomicStore:opts.mobileAtomicStore || createRemoteMobileAtomicStore(env) }),
       processFavoriteReminders({ store, board: reminderBoard, env, notify: notifyUser }),
@@ -862,15 +862,19 @@ async function runSyncOnce(env, store, opts = {}) {
     const dingMod = await import('../packages/core/dingtalk.js').catch(() => null)
     const noticeMod = await import('../packages/core/notice.js').catch(() => null)
     const now = nowISO()
-    const subs = await store.get('subs', [])
     const taskEntries = await store.list('tasks:')
+    const isPending = task => task && !taskLifecycle(task).archived && !task.done && !task.takenAt
+    const expiredSubscriptions = new Map()
+    let subscriptions
+    const machineById = new Map(nextMachines.map(machine => [String(machine.id), machine]))
     let notified = 0
 
-    for (const { key } of taskEntries) {
+    for (const { key, value: savedTasks } of taskEntries) {
       const userId = key.slice('tasks:'.length)
+      if (Array.isArray(savedTasks) && !savedTasks.some(isPending) && retainedTasks(savedTasks).length === savedTasks.length) continue
       const value = await pruneUserTasks(store, buildingId, userId)
-      const registration = await store.get('occupancy:' + buildingId, {})
-      const user = await store.get(`user:${userId}`, null)
+      if (!value.some(isPending)) continue
+      const [registration, user] = await readMany(store, [['occupancy:' + buildingId, {}], [`user:${userId}`, null]])
       // 取衣提醒关闭时不推；旧用户没有这个字段，默认开启
       if (user && (user.disabled || user.blocked || user.notifyOn === false)) continue
       const lead = normalizeLead(user && user.notifyLeadMin)
@@ -879,10 +883,9 @@ async function runSyncOnce(env, store, opts = {}) {
         const t = { ...original }
         if (taskLifecycle(t).archived || t.done || t.takenAt) continue
         if (!taskMatchesOccupancy(t, registration?.[t.machineId], userId)) continue
-        const latestBoard = (await store.get(`machines:${buildingId}`,null))?.board || board
-        const currentMachine = latestBoard.floors.flatMap(f=>f.machines).find((machine) => String(machine.id) === String(t.machineId))
+        const currentMachine = machineById.get(String(t.machineId))
         if (!currentMachine) continue
-        const clock = resolveMachineTime(currentMachine,{task:t,now:Date.now(),snapshotAt:latestBoard.updatedAt})
+        const clock = resolveMachineTime(currentMachine,{task:t,now:Date.now(),snapshotAt:board.updatedAt})
         const confirmed = clock.confirmedFinished
         const running = ['occupied','abnormal','busy'].includes(currentMachine.upstreamState || currentMachine.state) && currentMachine.availabilitySource !== 'user_report'
         const left = confirmed ? 0 : clock.remainingMinutes
@@ -891,7 +894,7 @@ async function runSyncOnce(env, store, opts = {}) {
         // eligible independently of a different channel's success.
         if (!phase || clock.stale || phase === 'lead' && t.notified && !t.notifyChannels?.lead || t.notifyPhases?.[phase]) continue
         t.notifyAttemptAt = nowISO()
-        if (!isMachineDormEnabled(currentMachine, await currentDormCatalog(store, env.SITE_BUILDINGS), savedMapping?.mapping || {})) continue
+        if (!isMachineDormEnabled(currentMachine, catalog, savedMapping?.mapping || {})) continue
         // 统一文案：钉钉用卡片（title + markdown），Web Push 用纯文本兜底
         const notice =
           noticeMod && typeof noticeMod.buildTakeNotice === 'function'
@@ -929,21 +932,18 @@ async function runSyncOnce(env, store, opts = {}) {
             return nativePush.notify(userId,nativeNotice)
           }})
         }
-        const userSubsCount = (Array.isArray(subs) ? subs : []).filter((s) => s.userId === userId).length
+        subscriptions ??= await store.get('subs', [])
+        const userSubs = (Array.isArray(subscriptions) ? subscriptions : []).filter(s => s.userId === userId)
 
         // Web Push
         if (webpushMod && typeof webpushMod.createWebPush === 'function') {
-          const userSubs = (Array.isArray(subs) ? subs : []).filter((s) => s.userId === userId)
           const wp = webpushMod.createWebPush(env)
           for (const s of userSubs) {
             const destination = s.subscription?.endpoint || s.endpoint || ''
             channels.push({ id:'web:' + await mobileDigest(destination), send:async()=>{
               const sub = s.subscription || { endpoint: s.endpoint, keys: s.keys }
               const r = await wp.send(sub, { type:'done', taskId:t.id, title:notice.title, body:text, text, tag:'task-'+t.id, url:'/#/task' })
-              if (r && r.gone) {
-                const idx = subs.indexOf(s)
-                if (idx >= 0) subs.splice(idx, 1)
-              }
+              if (r?.gone && destination) expiredSubscriptions.set(destination, s)
               return r
             } })
           }
@@ -980,7 +980,7 @@ async function runSyncOnce(env, store, opts = {}) {
             timeSource: clock.source,
             phase,
             channels: {
-              push: Boolean(userSubsCount),
+              push: Boolean(userSubs.length),
               dm: Boolean(user && user.dingUserId),
             },
             delivery:delivery.state,
@@ -995,7 +995,16 @@ async function runSyncOnce(env, store, opts = {}) {
         await store.put(key, merged)
       }).catch(() => {})
     }
-    if (Array.isArray(subs)) await store.put('subs', subs).catch(() => {})
+    if (expiredSubscriptions.size) await withOperationLock(store, 'web-push-subscriptions', async () => {
+      const current = await store.get('subs', [])
+      if (!Array.isArray(current)) return
+      const next = current.filter(s => {
+        const expired = expiredSubscriptions.get(s.subscription?.endpoint || s.endpoint)
+        return !expired || expired.userId !== s.userId || expired.createdAt !== s.createdAt ||
+          JSON.stringify(expired.subscription || expired.keys) !== JSON.stringify(s.subscription || s.keys)
+      })
+      if (next.length !== current.length) await store.put('subs', next)
+    }).catch(() => {})
     out.notified = notified
     // 跳闸检测是附加功能：它自己出错不能把整个同步标记成失败
     try {
@@ -2291,15 +2300,17 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
       const pushMod = await import('../packages/core/webpush.js')
       const valid = await pushMod.validatePushSubscription(subscription)
       if (!valid.ok) return apiErr('bad_param','推送订阅无效，请重新开启通知')
-      const subs = await store.get('subs', [])
-      const arr = Array.isArray(subs) ? subs : []
-      const idx = arr.findIndex((s) => s.endpoint === subscription.endpoint)
-      const rec = { userId, endpoint: subscription.endpoint, keys: subscription.keys, createdAt: nowISO() }
-      if (idx >= 0 && arr[idx].userId !== userId) return apiErr('conflict','此浏览器订阅仍属于另一账号，请先取消浏览器订阅后重试',409)
-      if (idx >= 0) arr[idx] = rec
-      else arr.push(rec)
-      await store.put('subs', arr)
-      return json({ ok: true })
+      return await withOperationLock(store, 'web-push-subscriptions', async () => {
+        const subs = await store.get('subs', [])
+        const arr = Array.isArray(subs) ? [...subs] : []
+        const idx = arr.findIndex((s) => s.endpoint === subscription.endpoint)
+        const rec = { userId, endpoint: subscription.endpoint, keys: subscription.keys, createdAt: nowISO() }
+        if (idx >= 0 && arr[idx].userId !== userId) return apiErr('conflict','此浏览器订阅仍属于另一账号，请先取消浏览器订阅后重试',409)
+        if (idx >= 0) arr[idx] = rec
+        else arr.push(rec)
+        await store.put('subs', arr)
+        return json({ ok: true })
+      })
     } catch (e) {
       return apiErr('internal', '服务暂时不可用，请稍后重试', 500)
     }
@@ -2312,10 +2323,13 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
       if (!userId) return apiErr('unauthorized', '登录过期了，刷新一下', 401)
       const body = await c.req.json().catch(() => ({}))
       const endpoint = body && body.endpoint
-      const subs = await store.get('subs', [])
-      const arr = (Array.isArray(subs) ? subs : []).filter((s) => s.userId !== userId || s.endpoint !== endpoint)
-      await store.put('subs', arr)
-      return json({ ok: true })
+      return await withOperationLock(store, 'web-push-subscriptions', async () => {
+        const subs = await store.get('subs', [])
+        const current = Array.isArray(subs) ? subs : []
+        const next = current.filter((s) => s.userId !== userId || s.endpoint !== endpoint)
+        if (next.length !== current.length) await store.put('subs', next)
+        return json({ ok: true })
+      })
     } catch (e) {
       return apiErr('internal', '服务暂时不可用，请稍后重试', 500)
     }
