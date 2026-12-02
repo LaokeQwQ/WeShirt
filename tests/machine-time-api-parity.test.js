@@ -139,6 +139,18 @@ test('an early idle sample keeps the 3D board and My Laundry on the same platfor
   assert.equal((await get('/api/tasks')).tasks[0].completionConfirmed, true)
 })
 
+test('a sustained idle report can confirm a machine that stopped early', async t => {
+  const { store, get, env } = await fixture(t)
+  await runSync(env, store, { raws: [{ id: 'm', state: 'occupied', finishAt: iso(T + 30 * M) }] })
+  for (let minute = 1; minute <= 4; minute++) {
+    t.mock.timers.setTime(T + minute * M)
+    await runSync(env, store, { raws: [{ id: 'm', state: 'idle' }] })
+    const machine = (await get('/api/machines?dorm=guiyuan')).board.floors[0].machines[0]
+    assert.equal(machine.state, minute < 4 ? 'occupied' : 'idle')
+  }
+  assert.equal((await get('/api/tasks')).tasks[0].completionConfirmed, true)
+})
+
 test('only affirmative cycle evidence separates continuous busy snapshots and a longer same cycle stays attached', async t => {
   const { get, store, env } = await fixture(t)
   const sync = (minutes, orderId, end) => {
