@@ -1,4 +1,5 @@
 import { createHmac, randomBytes } from 'node:crypto'
+import { isIP } from 'node:net'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { runSync } from '../../server/app.js'
@@ -75,11 +76,13 @@ async function main() {
   try {
     const runtime = loadVpsRuntime(process.env)
     const port = Number(process.env.PORT || 9000)
+    const hostname = process.env.WESHIRT_LISTEN_HOST ?? '0.0.0.0'
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('port_invalid')
+    if (!isIP(hostname)) throw new Error('listen_host_invalid')
     database = createVpsDatabase(process.env.DATABASE_URL, { onError: report })
     const storage = createVpsDatabaseStores(database)
     await verifyVpsDatabase(database, storage)
-    const service = startVpsService({ runtime, database, storage, staticRoot: resolve('dist'), port, hostname: '0.0.0.0' })
+    const service = startVpsService({ runtime, database, storage, staticRoot: resolve('dist'), port, hostname })
     let stopping = false
     function shutdown() {
       if (stopping) return
@@ -94,7 +97,7 @@ async function main() {
     process.once('SIGTERM', shutdown)
   } catch (error) {
     const startupCodes = ['vps_sync_interval_invalid', 'auth_secret_invalid', 'public_origin_invalid', 'channel_secret_invalid',
-      'port_invalid', 'database_url_invalid', 'database_role_invalid', 'database_migrations_missing']
+      'port_invalid', 'listen_host_invalid', 'database_url_invalid', 'database_role_invalid', 'database_migrations_missing']
     report(startupCodes.includes(error?.message) ? error.message : 'startup_failed')
     await database?.end()
     process.exitCode = 1

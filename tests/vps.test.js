@@ -21,14 +21,14 @@ let storage
 before(async () => {
   database = new PGlite()
   await database.waitReady
-  const path = new URL('../tools/vps/postgres/10-bootstrap.sh', import.meta.url)
-  const bootstrap = (await readFile(path, 'utf8')).split("<<'SQL'\n")[1].split('\nSQL')[0]
+  const path = new URL('../tools/vps/postgres/bootstrap.sql', import.meta.url)
+  const bootstrap = await readFile(path, 'utf8')
   const { rows } = await database.query('SELECT current_database() AS name')
   const roleSql = bootstrap.split('\n').filter(line => !line.startsWith('\\')).join('\n')
-    .replaceAll(':"database"', '"' + rows[0].name + '"').replace(":'database_password'", "'fixture'")
+    .replaceAll(':"DBNAME"', '"' + rows[0].name + '"').replace(":'database_password'", "'fixture'")
   await database.exec(roleSql)
-  for (const match of bootstrap.matchAll(/^\\i \/weshirt-migrations\/(.+\.sql)$/gm)) {
-    await database.exec(await readFile(new URL('../cloudbase/migrations/' + match[1], import.meta.url), 'utf8'))
+  for (const match of bootstrap.matchAll(/^\\ir (.+\.sql)$/gm)) {
+    await database.exec(await readFile(new URL(match[1], path), 'utf8'))
   }
   storage = createVpsDatabaseStores(database)
   await assert.rejects(verifyVpsDatabase(database, storage), /database_role_invalid/)

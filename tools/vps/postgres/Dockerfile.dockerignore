@@ -6,3 +6,4 @@
 !tools/vps/
 !tools/vps/postgres/
 !tools/vps/postgres/10-bootstrap.sh
+!tools/vps/postgres/bootstrap.sql

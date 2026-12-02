@@ -25,3 +25,15 @@ docker compose exec app node -e "fetch('http://localhost:9000/api/site',{headers
 ## 备份和日志
 
 使用 PostgreSQL 管理用户定期导出两张持久化业务表，并对备份加密后存放到另一台机器。同步保存受保护的运行配置和 OTA 发行包。读取容器日志使用 `docker compose logs --tail 100 app db proxy`。如更改数据库密码，先在 PostgreSQL 内更新对应账户，再更新 Compose 配置并重建应用。首次初始化脚本只在空数据库卷执行。
+
+## 使用 Pigsty 管理 PostgreSQL
+
+使用 Pigsty `meta` 时，先在 Pigsty 配置中调整基础设施的 Nginx 端口，把 80/443 留给 Caddy。应用的同步器使用 PostgreSQL 会话锁，`DATABASE_URL` 直连 PostgreSQL 的 5432 端口。应用与数据库同机时使用回环地址，并限制数据库、Patroni 和 etcd 的外部访问。
+
+在已有 Pigsty PostgreSQL 中，以数据库管理员创建空库 `weshirt`，将应用随机密码放进 `WESHIRT_DATABASE_PASSWORD`，然后从仓库根目录执行下列命令。数据库管理员读取该变量，避免将密码放在参数里。脚本会新建应用专用角色，适合独立实例。
+
+```sh
+psql -X -v ON_ERROR_STOP=1 --single-transaction -d weshirt -f tools/vps/postgres/bootstrap.sql
+```
+
+导入数据库后，用 `npm ci` 和 `npm run build:vps` 构建应用。原生运行时设置 `WESHIRT_LISTEN_HOST=127.0.0.1`、`PORT=9000`，从仓库根目录以专用服务账号启动。运行配置用受保护的 dotenv 文件保存，可通过命令 `node --env-file=/etc/weshirt/runtime.env tools/vps/index.mjs` 加载。原生 Caddy 配置中的上游地址改为 `127.0.0.1:9000`。发行包放在 `dist/updates/android`，每次构建后从单独保存的发行目录恢复。

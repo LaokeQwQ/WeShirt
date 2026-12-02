@@ -6,11 +6,9 @@ COPY vite.config.js ./
 COPY frontend/ frontend/
 COPY public/ public/
 COPY packages/ packages/
-COPY cloudbase/downloads/ downloads/
-RUN npm run build \
-    && mkdir -p dist/download \
-    && cp downloads/index.html downloads/style.css downloads/icon.svg downloads/release.js dist/download/ \
-    && sed -i 's|src="./release.js"|src="./release.js" data-release-base="/updates/android/"|' dist/download/index.html
+COPY cloudbase/downloads/ cloudbase/downloads/
+COPY tools/vps/build-static.mjs tools/vps/build-static.mjs
+RUN npm run build:vps
 
 FROM node:22-bookworm-slim
 WORKDIR /app
@@ -23,7 +21,7 @@ COPY server/ server/
 COPY tools/cloudbase-run/service.mjs tools/cloudbase-run/storage.mjs tools/cloudbase-run/
 COPY tools/cloudbase-fn/weshirt-api-preview/handler.mjs tools/cloudbase-fn/weshirt-api-preview/
 COPY tools/cloudbase-fn/weshirt-channel-gateway/index.mjs tools/cloudbase-fn/weshirt-channel-gateway/
-COPY tools/vps/*.mjs tools/vps/
+COPY tools/vps/index.mjs tools/vps/database.mjs tools/vps/scheduler.mjs tools/vps/
 USER node
 EXPOSE 9000
 CMD ["node", "tools/vps/index.mjs"]
