@@ -10,11 +10,11 @@
       </template>
     </van-nav-bar>
 
-    <div ref="stageRef" class="stage" :class="{ 'has-panel': selected || facility }" tabindex="0" role="region" aria-label="3D洗衣房，数字1到7选择洗衣机，D后按1或2选择烘干机，左右箭头切换，Escape回全景" @keydown="onStageKeydown">
+    <div ref="stageRef" class="stage" :class="{ 'has-panel': selected || facility }" tabindex="0" role="region" :aria-label="`3D洗衣房，数字1到${layout.preview ? 5 : 7}选择洗衣机，D后按1或2选择烘干机，左右箭头切换，Escape回全景`" @keydown="onStageKeydown">
       <div v-if="loading" class="stage-mask" role="status"><span class="spin" aria-hidden="true"></span>正在准备场景…</div>
       <div v-else-if="!boardReady && !dataError" class="room-data-loading" role="status">正在读取机器状态…</div>
 
-      <div class="legend">
+      <div v-if="!layout.preview" class="legend">
         <span><i class="dot idle"></i>空闲</span>
         <span><i class="dot occ"></i>占用</span>
         <span><i class="dot abn"></i>异常占用</span>
@@ -27,7 +27,7 @@
       </div>
       <div v-if="dataError" class="room-refresh-error" role="status"><span>{{ dataError }}</span><button type="button" @click="retrySync">重试刷新</button></div>
 
-      <div class="orientation">站在门口向里看 · 右手边 D1·1–4 · 左手边 开水机·D2·5–7</div>
+      <div class="orientation">{{ layout.orientation }}</div>
       <label class="quality-control">画质
         <select v-model="qualityPreference" aria-label="3D画质" @change="changeQuality">
           <option value="auto">自动 · {{ qualityName }}</option>
@@ -35,7 +35,7 @@
         </select>
       </label>
       <div class="machine-shortcuts" aria-label="快速选择机位">
-        <button v-for="slot in SLOTS" :key="slot.no" :aria-label="`${slot.no}号${slot.kind === 'dryer' ? '烘干机' : '洗衣机'}`" :aria-pressed="selected?.no === slot.no" :disabled="!boardReady" @click="selectSlot(slot.no)">{{ slot.no }}</button>
+        <button v-for="slot in layout.slots" :key="slot.no" :aria-label="`${slot.no}号${slot.kind === 'dryer' ? '烘干机' : '洗衣机'}`" :aria-pressed="selected?.no === slot.no" :disabled="!boardReady" @click="selectSlot(slot.no)">{{ slot.no }}</button>
       </div>
     </div>
 
@@ -56,15 +56,16 @@
         </header>
         <div v-if="selected" class="mp-machine-nav">
           <button type="button" class="mp-nav" aria-label="上一台机器" @click="switchMachine(-1)">‹</button>
-          <div class="mp-tabs" role="tablist" aria-label="机位操作">
+          <div v-if="!layout.preview" class="mp-tabs" role="tablist" aria-label="机位操作">
             <button id="mp-register-tab" type="button" role="tab" :aria-selected="panelTab === 'register'" aria-controls="mp-register" @click="panelTab = 'register'">登记提醒</button>
             <button id="mp-comments-tab" type="button" role="tab" :aria-selected="panelTab === 'comments'" aria-controls="mp-comments" @click="panelTab = 'comments'">本机留言<span v-if="machineMessages.length"> {{ machineMessages.length }}</span></button>
           </div>
+          <span v-else class="mp-preview-label">机位预览</span>
           <button type="button" class="mp-nav" aria-label="下一台机器" @click="switchMachine(1)">›</button>
         </div>
         <div class="mp-body" :key="selected?.no || facility">
           <ul v-if="facility" class="mp-rules"><li v-for="line in FACILITY_RULES[facility]" :key="line">{{ line }}</li></ul>
-          <p v-else-if="selected?.layoutOnly" class="mp-hint-dim">暂时无法确认机器状态，当前仅显示机位。</p>
+          <p v-else-if="selected?.layoutOnly" class="mp-hint-dim">{{ layout.preview ? '此机位尚未绑定设备。' : '暂时无法确认机器状态，当前仅显示机位。' }}</p>
           <template v-else-if="selected">
             <div v-show="panelTab === 'register'" id="mp-register" role="tabpanel" aria-labelledby="mp-register-tab">
               <p v-if="selected.state === 'unknown'" class="mp-hint-dim">此机位暂未匹配设备，请先确认现场情况。</p>
@@ -157,14 +158,18 @@ import { normalizeQualityPreference, chooseInitialQuality, renderInterval, creat
 import { createSlotPlate } from '../room/slotPlate'
 import { mergeStaticEnvironment, disposeObjectResources } from '../room/resources'
 import { createGarmentAssets, makeGarmentPile } from '../room/garments'
-import { roomDampingFactor } from '../room/motion'
+import { propAngle, roomDampingFactor } from '../room/motion'
 import { createCompatibleRenderer, signalRoomFailure } from '../room/compatibility'
 import { ROOM_QUALITY, roomPixelRatio, createAdaptiveRoomQuality } from '../room/quality'
+import { LIUYUAN_ROOM, roomLayout, unboundRoomSlot } from '../room/layouts'
+import { buildLiuyuanEnvironment } from '../room/liuyuanEnvironment'
 import { WASHER_PROGRAMS, machineRemainingMinutes, machineActionName, registrationSnapshot, registrationDescription, registrationBody, createUserActionConfirmation } from '../taskRegistration'
 import '../userActionConfirm.css'
 
 const userStore = useUserStore()
 const dorm = useDormStore()
+// The room route is remounted when the selected building changes.
+const layout = roomLayout(dorm.code)
 
 const router = useRouter()
 const route = useRoute()
@@ -510,21 +515,6 @@ async function recoverFault() {
   }
 }
 
-// 场景编号 → 空间坐标（x 正为右，z 正为近）
-// 机器直放、略微靠墙（墙面 x=±2.05，机身背面距墙约 0.32m，背后留投放装置/水管空间）
-// 现场布局：右手边从近到远 = D1、1、2、3、4；左手边 = 开水机、D2、7、6、5
-const SLOTS = [
-  { no: 'D1', kind: 'dryer', x: 1.42, z: 2.7 },
-  { no: 1, kind: 'washer', x: 1.42, z: 1.65 },
-  { no: 2, kind: 'washer', x: 1.42, z: 0.6 },
-  { no: 3, kind: 'washer', x: 1.42, z: -0.45 },
-  { no: 4, kind: 'washer', x: 1.42, z: -1.5 },
-  { no: 'D2', kind: 'dryer', x: -1.42, z: 2.7 },
-  { no: 7, kind: 'washer', x: -1.42, z: 1.65 },
-  { no: 6, kind: 'washer', x: -1.42, z: 0.6 },
-  { no: 5, kind: 'washer', x: -1.42, z: -0.45 }
-]
-
 const STATE_HEX = {
   idle: 0x22c55e,
   occupied: 0xf59e0b,
@@ -559,7 +549,7 @@ let rafId = 0
 let resizeHandler = null
 let visHandler = null
 let clickTargets = [] // 可拾取的 mesh 列表
-const windowSashes = [] // 可推开的窗扇 { group, closedRot, openRot, targetRot }
+const windowSashes = []
 let faucetStream = null // 空水龙头的水流（点开时可见）
 let faucetOn = false
 const machines = [] // { no, slot, group, ringMat, label, data }
@@ -669,9 +659,18 @@ function makeFaucet({ axis = 'x', sign = 1, clickable = false } = {}) {
   addCyl(.014, .018, .053, .033, 0, 0, horizontal)
   addCyl(.018, .018, .052, .059, -.012, 0)
   if (clickable) {
-    addCyl(.008, .009, .023, .059, .024, 0)
-    addBox(.042, .009, .012, .059, .038, 0, dark)
-    addBox(.012, .009, .042, .059, .038, 0, dark)
+    const valve = new THREE.Group()
+    valve.position.copy(along(.059 * sign, .024, 0))
+    for (const mesh of [
+      addCyl(.008, .009, .023, .059, .024, 0),
+      addBox(.052, .009, .012, .059, .038, 0, dark),
+      addBox(.012, .009, .033, .059, .038, 0, dark),
+    ]) {
+      mesh.position.sub(valve.position)
+      valve.add(mesh)
+    }
+    g.add(valve)
+    g.userData.valve = valve
     addCyl(.012, .014, .056, .093, -.016, 0, horizontal)
     addCyl(.014, .012, .035, .115, -.031, 0)
     const opening = new THREE.Mesh(new THREE.CircleGeometry(.009, 12), dark)
@@ -931,16 +930,17 @@ function buildDrumInterior(group, facing, doorR, isDryer) {
 function buildMachine(slot) {
   const group = new THREE.Group()
   group.position.set(slot.x, 0, slot.z)
+  group.rotation.y = slot.rotation ?? 0
   // 正面朝走道，机身摆正（不倾斜）
-  const facing = slot.x > 0 ? -1 : 1
+  const facing = slot.facing ?? (slot.x > 0 ? -1 : 1)
   const isDryer = slot.kind === 'dryer'
   const bodyH = isDryer ? 1.02 : 0.95
 
   // 机身：烘干机略高、金属感更强、颜色略浅
   const bodyMat = new THREE.MeshStandardMaterial({
-    color: isDryer ? 0x3b4757 : 0x27313f,
-    roughness: isDryer ? 0.5 : 0.72,
-    metalness: isDryer ? 0.38 : 0.18
+    color: layout.preview ? 0x8f8980 : isDryer ? 0x3b4757 : 0x27313f,
+    roughness: layout.preview ? 0.42 : isDryer ? 0.5 : 0.72,
+    metalness: layout.preview ? 0.57 : isDryer ? 0.38 : 0.18
   })
   const doorR = isDryer ? 0.23 : 0.205
   const outline = new THREE.Shape()
@@ -965,7 +965,7 @@ function buildMachine(slot) {
 
   // 顶盖
   const topMat = new THREE.MeshStandardMaterial({
-    color: isDryer ? 0x475464 : 0x35404f,
+    color: layout.preview ? 0xa19d90 : isDryer ? 0x475464 : 0x35404f,
     roughness: 0.4,
     metalness: 0.35
   })
@@ -1093,7 +1093,8 @@ function buildMachine(slot) {
   group.add(strip)
 
   // 机器后方配套：洗衣机 = 投放装置+液体盒+水龙头+水管+插座+空开；烘干机 = 只有空开
-  buildBackUtility(group, facing, bodyH, isDryer)
+  const wallDistance = layout.preview ? slot.wallDistance ?? LIUYUAN_ROOM.width / 2 - Math.abs(slot.x) : undefined
+  buildBackUtility(group, facing, bodyH, isDryer, wallDistance)
 
   const label = createSlotPlate(slot.no,{facing,bodyHeight:bodyH})
   clickTargets.push(label.plate)
@@ -1133,8 +1134,9 @@ function buildMachine(slot) {
     xMark: drum.xMark,
     stripMat,
     strip, queueGroup,
-    data: null
+    data: layout.preview ? unboundRoomSlot(slot) : null,
   }
+  if (layout.preview) applyDrumVisual(m)
   machines.push(m)
   return m
 }
@@ -1357,9 +1359,8 @@ function makeSocket(back, w, y, z) {
 // 机器后方配套（坐标均为相对机器中心，w = 机器中心到墙面距离）：
 // 洗衣机：投放装置 + 洗衣液/除菌液 + 水龙头 + 两根水管 + 插座 + 空开
 // 烘干机：只有空开（不接水、不用投放洗衣液）
-function buildBackUtility(group, facing, bodyH, isDryer) {
+function buildBackUtility(group, facing, bodyH, isDryer, w = 2.05 - Math.abs(group.position.x)) {
   const back = -facing // 指向墙面的方向
-  const w = 2.05 - Math.abs(group.position.x) // 机器中心到墙面的距离
   const util = new THREE.Group()
 
   // 烘干机：空开 + 插座（电源线插在插座上，不接水、不用投放洗衣液）
@@ -1583,6 +1584,11 @@ function makeWindowViewTexture(hour) {
 // 后墙两扇窗，每扇是「双开窗」：左右两片各自铰链、各自把手，向外推开 45°。
 // 黑色窗框（现场是深色铝合金），窗台木色。
 function buildWindows() {
+  const single = layout.preview ? LIUYUAN_ROOM.window : null
+  const roomWidth = single ? LIUYUAN_ROOM.width : 4.1
+  const roomHeight = single ? LIUYUAN_ROOM.height : 2.6
+  const endZ = single ? LIUYUAN_ROOM.back : -2.1
+  const windowY = single?.y ?? 1.5
   const frameMat = new THREE.MeshStandardMaterial({
     color: 0x2b3745,
     roughness: 0.34,
@@ -1611,45 +1617,45 @@ function buildWindows() {
 
   // 窗外景色（整幅画面，宽度收在墙面范围内，避免从墙边缘溢出穿模）
   const backdrop = new THREE.Mesh(
-    new THREE.PlaneGeometry(4.06, 1.9),
+    new THREE.PlaneGeometry(single?.width ?? 4.06, single?.height ?? 1.9),
     new THREE.MeshBasicMaterial({ map: viewTex })
   )
-  backdrop.position.set(0, 1.5, -2.145)
+  backdrop.position.set(single?.x ?? 0, windowY, endZ - 0.045)
   scene.add(backdrop)
 
-  const WIN_COUNT = 2 // 后墙两扇窗
-  const winW = 1.35 // 每扇窗宽（里面分左右两片对开）
-  const winH = 1.3
+  const WIN_COUNT = single ? 1 : 2
+  const winW = single?.width ?? 1.35
+  const winH = single?.height ?? 1.3
   const gap = 0.34
   const totalW = winW * WIN_COUNT + gap * (WIN_COUNT - 1)
-  const startX = -totalW / 2 + winW / 2
+  const startX = single?.x ?? -totalW / 2 + winW / 2
 
   // 后墙（带两处窗洞，由墙段拼成：窗台以下 + 窗顶以上 + 窗间竖条）
-  const wallTexEnd = makeTileTexture({ tiles: 4, base: [188, 172, 136], grout: '#4a4234', vary: 8 })
-  wallTexEnd.repeat.set(4.1 / 1.2, 2.6 / 1.2)
+  const wallTexEnd = makeTileTexture(single ? { base: [200, 188, 162], grout: '#b0a58e', vary: 3 } : { tiles: 4, base: [188, 172, 136], grout: '#4a4234', vary: 8 })
+  wallTexEnd.repeat.set(roomWidth / 1.2, roomHeight / 1.2)
   const wallMatEnd = new THREE.MeshStandardMaterial({
     map: wallTexEnd,
     roughness: 0.55,
     side: THREE.DoubleSide
   })
-  const winTop = 1.5 + winH / 2 // 2.15
-  const winBottom = 1.5 - winH / 2 // 0.85
+  const winTop = windowY + winH / 2
+  const winBottom = windowY - winH / 2
   const segs = [
-    [4.1, winBottom, 0, winBottom / 2], // 窗台以下
-    [4.1, 2.6 - winTop, 0, winTop + (2.6 - winTop) / 2] // 窗顶以上
+    [roomWidth, winBottom, 0, winBottom / 2],
+    [roomWidth, roomHeight - winTop, 0, winTop + (roomHeight - winTop) / 2]
   ]
   // 窗间竖条：左边缘、窗与窗之间、右边缘
-  let edge = -2.05
+  let edge = -roomWidth / 2
   for (let i = 0; i < WIN_COUNT; i++) {
     const cx = startX + i * (winW + gap)
     const left = cx - winW / 2
-    if (left - edge > 0.005) segs.push([left - edge, winH, (edge + left) / 2, 1.5])
+    if (left - edge > 0.005) segs.push([left - edge, winH, (edge + left) / 2, windowY])
     edge = cx + winW / 2
   }
-  if (2.05 - edge > 0.005) segs.push([2.05 - edge, winH, (edge + 2.05) / 2, 1.5])
+  if (roomWidth / 2 - edge > 0.005) segs.push([roomWidth / 2 - edge, winH, (edge + roomWidth / 2) / 2, windowY])
   for (const [w, h, x, y] of segs) {
     const seg = new THREE.Mesh(new THREE.PlaneGeometry(w, h), wallMatEnd)
-    seg.position.set(x, y, -2.1)
+    seg.position.set(x, y, endZ)
     seg.receiveShadow = true
     scene.add(seg)
   }
@@ -1659,14 +1665,14 @@ function buildWindows() {
 
     // ── 固定外框（黑色铝合金）──
     const outBars = [
-      [winW, 0.06, cx, 1.5 + winH / 2],
-      [winW, 0.06, cx, 1.5 - winH / 2],
-      [0.06, winH, cx - winW / 2 + 0.03, 1.5],
-      [0.06, winH, cx + winW / 2 - 0.03, 1.5]
+      [winW, 0.06, cx, winTop],
+      [winW, 0.06, cx, winBottom],
+      [0.06, winH, cx - winW / 2 + 0.03, windowY],
+      [0.06, winH, cx + winW / 2 - 0.03, windowY]
     ]
     for (const [w, h, x, y] of outBars) {
       const bar = new THREE.Mesh(new THREE.BoxGeometry(w, h, 0.06), windowFrameMat)
-      bar.position.set(x, y, -2.032)
+      bar.position.set(x, y, endZ + 0.068)
       scene.add(bar)
     }
 
@@ -1715,16 +1721,16 @@ function buildWindows() {
       clickTargets.push(glass, grip, stem)
 
       // 铰链在窗洞左右两侧竖轴，向外（-z）推开 45°
-      sash.position.set(cx + hingeX, 1.5, -2.058)
+      sash.position.set(cx + hingeX, windowY, endZ + 0.042)
       sash.userData.windowIdx = idx
       scene.add(sash)
-      windowSashes.push({ group: sash, closedRot: 0, openRot: -side * (Math.PI / 4), targetRot: 0 })
+      windowSashes.push({ group: sash, openRot: -side * (Math.PI / 4), targetRot: 0, fromRot: 0, elapsed: 0.42 })
     }
   }
 
   // 窗台
   const sill = new THREE.Mesh(new THREE.BoxGeometry(totalW + 0.24, 0.06, 0.14), frameMat)
-  sill.position.set(0, 1.5 - winH / 2 - 0.06, -1.99)
+  sill.position.set(single?.x ?? 0, winBottom - 0.06, endZ + 0.11)
   scene.add(sill)
 }
 
@@ -2049,7 +2055,7 @@ function buildBreakerBox() {
   scene.add(tag)
 }
 
-// 走廊真实感道具：灭火器 / 小心地滑 A 字牌 / 公告栏 / 拖把池+拖把 / 地漏
+// 桂园的公告栏、空水龙头、垃圾桶、走廊、地漏和储物架。
 function buildCorridorProps() {
   // 通用：Canvas 文字面板（公告、警示牌用）
   function textPanel({ w, h, bg, fg, title, lines, titleColor }) {
@@ -2143,7 +2149,7 @@ function buildCorridorProps() {
   splash.position.set(spoutX, 0.012, 3.15)
   splash.visible = false
   scene.add(splash)
-  faucetStream = { stream, splash }
+  faucetStream = { stream, splash, valve: spareTap.userData.valve, fromRot: 0, targetRot: 0, elapsed: 0.28, flow: 0 }
 
   // ⑤ 网状垃圾桶（靠门那侧、开水机旁边）：竖杆 + 圆环围成的铁丝网桶 + 黑色垃圾袋内衬
   const binMat = new THREE.MeshStandardMaterial({ color: 0x8a939e, roughness: 0.35, metalness: 0.8 })
@@ -2231,29 +2237,12 @@ function buildCorridorProps() {
   hallDoor.rotation.y = Math.PI // 朝房间内
   scene.add(hallDoor)
 
-  // 拖把靠在里侧左墙，不再放没有用途的水桶和水龙头
-  // 拖把：细杆 + 布条头，斜靠墙
-  const mopStick = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.009, 0.009, 1.25, 6),
-    new THREE.MeshStandardMaterial({ color: 0x9a7a52, roughness: 0.7 })
-  )
-  mopStick.position.set(-1.88, 0.62, -1.35)
-  mopStick.rotation.z = 0.18
-  scene.add(mopStick)
-  const mopHead = new THREE.Mesh(
-    new THREE.SphereGeometry(0.06, 8, 6),
-    new THREE.MeshStandardMaterial({ color: 0xcfd6dd, roughness: 0.95 })
-  )
-  mopHead.scale.set(1, 0.55, 1)
-  mopHead.position.set(-1.78, 0.035, -1.35)
-  scene.add(mopHead)
-
   // ⑤ 地漏 ×2（靠里侧墙根，贴着机器排的墙边）
   const drainMat = new THREE.MeshStandardMaterial({ color: 0x2b323c, roughness: 0.4, metalness: 0.6 })
   const drainRingMat = new THREE.MeshStandardMaterial({ color: 0x171d25, roughness: 0.6 })
   for (const [dx, dz] of [
     [1.84, 0.55],
-    [-1.84, -0.75],
+    [-1.84, -1.05],
     [-1.86, 3.15] // 空水龙头正下方（水流落点）
   ]) {
     const d = new THREE.Mesh(new THREE.CircleGeometry(0.065, 20), drainMat)
@@ -2329,12 +2318,9 @@ function buildCorridorProps() {
 // 地板占了近半个屏幕，近处的 D1/D2 又被两侧裁掉。
 // 现在压到站立视高（1.72）并把视线压低一点：天花板只留顶部一条，
 // 走道和两排机器成为画面主体；视场角 72° —— 再窄装不下两排，再宽边缘畸变会回来。
-const CAM_PORTRAIT = { pos: [0, 1.72, 4.3], target: [0, 0.74, -1.3], fov: 72 }
-const CAM_LANDSCAPE = { pos: [0, 1.9, 4.2], target: [0, 0.8, -0.8], fov: 58 }
-
 function defaultCam() {
   const aspect = camera?.aspect || window.innerWidth / Math.max(window.innerHeight, 1)
-  return aspect < 0.85 ? CAM_PORTRAIT : CAM_LANDSCAPE
+  return aspect < 0.85 ? layout.cameras.portrait : layout.cameras.landscape
 }
 
 // 缩放/俯仰边界：房间只有 3×7 米，松了会穿墙钻进机器里
@@ -2429,7 +2415,7 @@ function initThree() {
 
   // 展示用：?view=back 从房间内部回看门口墙（门框 + 电闸）
   // 注意相机要在后墙（z=-2.1）以内，否则窗框会糊满镜头
-  if (route.query.view === 'back') {
+  if (!layout.preview && route.query.view === 'back') {
     controls.minDistance = 0.3
     controls.maxPolarAngle = Math.PI * 0.95
     controls.minPolarAngle = 0.05
@@ -2439,7 +2425,7 @@ function initThree() {
     controls.update()
   }
   // 回归用：?view=door 贴近 4 号机（占用中）舱门，检查桶内衣物/水面是否穿模
-  if (route.query.view === 'door') {
+  if (!layout.preview && route.query.view === 'door') {
     controls.minDistance = 0.3
     controls.maxPolarAngle = Math.PI * 0.95
     controls.minPolarAngle = 0.05
@@ -2449,7 +2435,7 @@ function initThree() {
     controls.update()
   }
   // 回归用：?view=wall 从走道斜看右墙（投放装置 / 液体盒 / 水龙头 / 水管）
-  if (route.query.view === 'wall') {
+  if (!layout.preview && route.query.view === 'wall') {
     controls.minDistance = 0.3
     controls.maxPolarAngle = Math.PI * 0.95
     controls.minPolarAngle = 0.05
@@ -2480,21 +2466,27 @@ function initThree() {
   fill.position.set(-3, 3, -2)
   scene.add(fill)
 
-  buildRoom()
-  buildWindows()
-  buildWaterBoiler()
-  buildDoorway()
-  buildBreakerBox()
-  buildCorridorProps()
-  for (const slot of SLOTS) buildMachine(slot)
+  if (layout.preview) {
+    buildLiuyuanEnvironment(scene, makeTileTexture)
+    buildWindows()
+  } else {
+    buildRoom()
+    buildWindows()
+    buildWaterBoiler()
+    buildDoorway()
+    buildBreakerBox()
+    buildCorridorProps()
+  }
+  for (const slot of layout.slots) buildMachine(slot)
   mergeStaticEnvironment(scene, [...clickTargets, ...windowSashes.map((sash) => sash.group),
     ...machines.flatMap((m) => [m.doorPivot, m.clothGroup, m.waterGroup, m.xMark, m.drumBase, m.strip, m.queueGroup]),
-    faucetStream?.stream, faucetStream?.splash], { shareMaterials: true })
+    faucetStream?.stream, faucetStream?.splash, faucetStream?.valve], { shareMaterials: true })
 
   // 灯管下方的点光源，制造顶灯光斑（暖白）
-  for (const x of [-0.85, 0.85]) {
-    const pl = new THREE.PointLight(0xffe4bd, 14, 7, 2)
-    pl.position.set(x, 2.32, 1.3)
+  const lampPositions = layout.preview ? [[0.45, 2.36, -1.3], [0.45, 2.36, 1.36]] : [[-0.85, 2.32, 1.3], [0.85, 2.32, 1.3]]
+  for (const pos of lampPositions) {
+    const pl = new THREE.PointLight(0xffe4bd, layout.preview ? 9 : 14, 7, 2)
+    pl.position.set(...pos)
     scene.add(pl)
   }
 
@@ -2534,7 +2526,7 @@ function initThree() {
     performanceWindow = { at: 0, frames: 0, sent: performanceWindow.sent }
     qualityMonitor.reset(performance.now())
     if (document.visibilityState === 'visible' && !contextFailed) {
-      syncData(true).catch(e => { dataError.value = e?.message || '刷新失败，保留上次有效状态' })
+      if (!layout.preview) syncData(true).catch(e => { dataError.value = e?.message || '刷新失败，保留上次有效状态' })
       lastRafTs = 0
       rafAccMs = 0
       timer?.reset()
@@ -2655,9 +2647,9 @@ function animate(ts) {
   if (disposed || contextFailed || document.visibilityState === 'hidden') { rafId = 0; return }
   rafId = requestAnimationFrame(animate)
   const busy = Boolean(cameraGoal) || interacting || pointerGesture.active || performance.now() - lastInteractionAt < 450
-  const animated = faucetOn || machines.some((machine) => machine.clothGroup?.visible ||
+  const animated = faucetOn || faucetStream?.elapsed < 0.28 || machines.some((machine) => machine.clothGroup?.visible ||
     (machine.doorPivot && Math.abs(machine.doorPivot.rotation.y - machine.doorTarget) > 0.002)) ||
-    windowSashes.some((sash) => Math.abs(sash.group.rotation.y - sash.targetRot) > 0.004)
+    windowSashes.some((sash) => sash.elapsed < 0.42)
   const interval = Math.max(busy && !interacting && !pointerGesture.active ? busyMinMs : 0, renderInterval({ busy, animated, reducedMotion, quality: qualityTier }))
 
   const firstFrame = !lastRafTs
@@ -2685,15 +2677,21 @@ function animate(ts) {
   flicker = reducedMotion || !animated ? 0.9 : 0.75 + Math.sin(t * 2.2) * 0.18
 
   // 窗扇平开动画（点把手开窗/关窗，绕左右两侧竖轴向外转）
-  for (const s of windowSashes) {
-    const cur = s.group.rotation.y
-    const diff = s.targetRot - cur
-    if (Math.abs(diff) > 0.004) s.group.rotation.y = reducedMotion ? s.targetRot : cur + diff * Math.min(1, dt * 5)
+  for (const sash of windowSashes) {
+    if (sash.elapsed >= 0.42) continue
+    sash.elapsed = reducedMotion ? 0.42 : sash.elapsed + dt
+    sash.group.rotation.y = propAngle(sash.fromRot, sash.targetRot, sash.elapsed, 0.42, reducedMotion)
   }
-  // 水流轻微摆动 + 落点水花闪动
-  if (faucetStream && faucetOn) {
-    faucetStream.stream.scale.x = 1 + Math.sin(t * 30) * 0.08
-    faucetStream.splash.material.opacity = 0.4 + Math.sin(t * 24) * 0.15
+  if (faucetStream && (faucetOn || faucetStream.elapsed < 0.28)) {
+    const tap = faucetStream
+    tap.elapsed = reducedMotion ? 0.28 : Math.min(0.28, tap.elapsed + dt)
+    tap.valve.rotation.y = propAngle(tap.fromRot, tap.targetRot, tap.elapsed, 0.28, reducedMotion)
+    tap.flow = tap.valve.rotation.y / (Math.PI / 2)
+    const flowing = tap.flow > 0.015
+    tap.stream.visible = tap.splash.visible = flowing
+    tap.stream.material.opacity = 0.42 * tap.flow
+    tap.stream.scale.x = reducedMotion ? 1 : 1 + Math.sin(t * 30) * 0.08
+    tap.splash.material.opacity = (reducedMotion ? 0.4 : 0.4 + Math.sin(t * 24) * 0.15) * tap.flow
   }
   for (const m of machines) {
     const state = m.data?.state
@@ -2798,7 +2796,11 @@ function onPointerUp(e) {
   // 窗户：点月牙锁推开/关合窗扇
   if (hit.userData.windowIdx !== undefined) {
     const s = windowSashes[hit.userData.windowIdx]
-    if (s) s.targetRot = Math.abs(s.targetRot - s.closedRot) < 0.01 ? s.openRot : s.closedRot
+    if (s) {
+      s.fromRot = s.group.rotation.y
+      s.targetRot = s.targetRot === 0 ? s.openRot : 0
+      s.elapsed = 0
+    }
     return
   }
 
@@ -2806,8 +2808,9 @@ function onPointerUp(e) {
   if (hit.userData.faucet) {
     faucetOn = !faucetOn
     if (faucetStream) {
-      faucetStream.stream.visible = faucetOn
-      faucetStream.splash.visible = faucetOn
+      faucetStream.fromRot = faucetStream.valve.rotation.y
+      faucetStream.targetRot = faucetOn ? Math.PI / 2 : 0
+      faucetStream.elapsed = 0
     }
     showToast(faucetOn ? '水龙头开了' : '水龙头关了')
     return
@@ -2855,8 +2858,8 @@ function focusMachine(m) {
   }
   const facing = m.slotFacing
   cameraGoal = {
-    pos: new THREE.Vector3(m.group.position.x + facing * 1.55, 0.95, m.group.position.z + 0.12),
-    target: new THREE.Vector3(m.group.position.x + facing * 0.45, 0.53, m.group.position.z)
+    pos: new THREE.Vector3(facing * 1.55, 0.95, 0.12).applyQuaternion(m.group.quaternion).add(m.group.position),
+    target: new THREE.Vector3(facing * 0.45, 0.53, 0).applyQuaternion(m.group.quaternion).add(m.group.position),
   }
   if (reducedMotion && camera && controls) {
     camera.position.copy(cameraGoal.pos)
@@ -2866,13 +2869,13 @@ function focusMachine(m) {
 }
 
 // 右排近→远，再沿左排远→近回到门口；包含所有九个实际机位。
-const NAV_ORDER = ['D1', 1, 2, 3, 4, 5, 6, 7, 'D2']
 function switchMachine(dir) {
   if (!selected.value) return
-  const idx = NAV_ORDER.indexOf(selected.value.no)
+  const order = layout.order
+  const idx = order.indexOf(selected.value.no)
   if (idx < 0) return
-  for (let step = 1; step < NAV_ORDER.length; step++) {
-    const next = NAV_ORDER[(idx + dir * step + NAV_ORDER.length) % NAV_ORDER.length]
+  for (let step = 1; step < order.length; step++) {
+    const next = order[(idx + dir * step + order.length) % order.length]
     const machine = machines.find((item) => item.no === next)
     if (machine?.data) { focusMachine(machine); return }
   }
@@ -2889,8 +2892,10 @@ function onStageKeydown(event) {
   if (event.key.toLowerCase() === 'd') { dryerKeyAt = performance.now(); event.preventDefault(); return }
   if (/^[1-7]$/.test(event.key)) {
     const dryer = performance.now() - dryerKeyAt < 1500 && dryerKeyAt > 0 && Number(event.key) <= 2
-    selectSlot(dryer ? `D${event.key}` : Number(event.key))
     dryerKeyAt = 0
+    const no = dryer ? `D${event.key}` : Number(event.key)
+    if (!layout.order.includes(no)) return
+    selectSlot(no)
   } else if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
     if (selected.value) switchMachine(event.key === 'ArrowRight' ? 1 : -1)
     else selectSlot('D1')
@@ -3123,14 +3128,18 @@ function applyMachineBoard(data) {
     if (m?.data) selected.value = { no: m.no, kind: m.kind || 'washer', ...m.data }
   }
 
-  // 回归用：?focus=4 直接选中某台并飞相机（配合 ?demo=1 截图验证悬浮面板）
+  applyInitialFocus()
+  boardReady.value = true
+}
+
+function applyInitialFocus() {
+  // 回归用：?focus=4 直接选中某个机位。
   if (route.query.focus && !selected.value) {
     const raw = route.query.focus
     const no = /^D[12]$/.test(raw) ? raw : Number(raw)
     const m = machines.find((x) => x.no === no)
     if (m?.data) focusMachine(m)
   }
-  boardReady.value = true
 }
 
 // 登记洗衣保存公开备注与消毒液选项，开洗自动退出自己的排队。
@@ -3219,9 +3228,9 @@ async function toggleQueue() {
 }
 
 async function bootstrap() {
-  if (dorm.code !== 'guiyuan' || disposed) return
+  if (!layout || disposed) return
   await nextTick()
-  if (disposed || dorm.code !== 'guiyuan') return
+  if (disposed) return
   try {
     if (contextFailed) { releaseThree(); contextFailed = false }
     if (!renderer) {
@@ -3235,18 +3244,24 @@ async function bootstrap() {
     return
   }
   if (!renderer || contextFailed) return
-  const cached = loadBoard.peek('guiyuan')
-  if (cached) {
-    try { applyMachineBoard(cached) }
-    catch (e) { dataError.value = e?.message || '暂时无法读取机器状态' }
+  if (layout.preview) {
+    boardLayoutOnly.value = true
+    boardReady.value = true
+    applyInitialFocus()
+  } else {
+    const cached = loadBoard.peek('guiyuan')
+    if (cached) {
+      try { applyMachineBoard(cached) }
+      catch (e) { dataError.value = e?.message || '暂时无法读取机器状态' }
+    }
+    // 先让场景可见；网络失败只影响机器状态，仍可浏览场景或走 2D。
+    void syncData().catch(() => {})
+    startPoll()
   }
-  // 先让场景可见；网络失败只影响机器状态，仍可浏览场景或走 2D。
-  void syncData().catch(() => {})
   if (pendingQualityFallback) {
     pendingQualityFallback = false
     showToast({ message: '当前环境暂无法启用所选画质，已切换省电', duration: 3000 })
   }
-  startPoll()
 }
 
 // 每 30s 拉一次看板，页面在前台时才轮询，后台标签页不打扰接口
@@ -3279,14 +3294,7 @@ onMounted(() => {
   window.addEventListener('resize', updateRoomViewport)
   window.visualViewport?.addEventListener('resize', updateRoomViewport)
   window.visualViewport?.addEventListener('scroll', updateRoomViewport)
-  if (dorm.code && dorm.code !== 'guiyuan') { router.replace('/list'); return }
-  if (dorm.code) bootstrap()
-})
-
-watch(() => dorm.code, (code) => {
-  if (!code) return
-  if (code !== 'guiyuan') { stopPoll(); router.replace('/list'); return }
-  bootstrap()
+  if (layout) bootstrap()
 })
 
 const countdownTimer = setInterval(() => {
@@ -3382,6 +3390,7 @@ onUnmounted(() => {
 
 <style scoped>
 .mp-original{display:block;font-size:11px;line-height:1.5;color:var(--text-dim);overflow-wrap:anywhere}
+.mp-preview-label { align-self: center; justify-self: center; color: #b8c6d7; font-size: 13px; }
 .dorm-switch { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border: 0; background: transparent; color: inherit; font-size: 15px; font-weight: 600; cursor: pointer; }
 .room-page :deep(.van-nav-bar__title) { max-width: calc(100% - 132px); margin-left: 12px; margin-right: auto; text-align: left; }
 .nav-actions {

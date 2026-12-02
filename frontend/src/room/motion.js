@@ -4,3 +4,9 @@ export function roomDampingFactor(deltaSeconds, dragging = false) {
   const seconds = Math.min(.1, Math.max(.001, Number(deltaSeconds) || 1/60))
   return 1 - Math.pow(1 - .2, seconds * 60)
 }
+
+export function propAngle(from, to, elapsed, duration, reducedMotion = false) {
+  if (reducedMotion || elapsed >= duration) return to
+  const t = Math.max(0, elapsed / duration)
+  return from + (to - from) * t * t * (3 - 2 * t)
+}
