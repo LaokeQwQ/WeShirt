@@ -43,10 +43,7 @@ export async function readAssistantEvents(response, { signal, onDelta, onReset, 
               replySize = 0
               onReset()
             } else if (event === 'done') {
-              if (typeof value?.reply !== 'string' || !value.reply || value.reply.length > MAX_REPLY_LENGTH ||
-                !Array.isArray(value.messages) || value.messages.length > 256 || !value.usage ||
-                !value.messages.every(message => ['user', 'assistant'].includes(message?.role) && typeof message.content === 'string' &&
-                  message.content.length <= MAX_REPLY_LENGTH && typeof message.at === 'string')) throw invalid()
+              if (typeof value?.reply !== 'string' || !value.reply || value.reply.length > MAX_REPLY_LENGTH || !value.usage) throw invalid()
               return value
             } else {
               const problem = value?.error

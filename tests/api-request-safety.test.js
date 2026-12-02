@@ -62,6 +62,19 @@ test('流式请求遇到登录失效不会自动重发，截断不能被当成�
   await assert.rejects(() => failure.streamAssistantChat({ input: 'question' }, options), { code: 'rate_limit', status: 429, eventId })
 })
 
+test('精简的流终态只需本次回答，缺少上游事件标识的 422 仍保留错误分类', async () => {
+  const options = { signal: new AbortController().signal, onDelta: () => {}, onReset: () => {} }
+  const compact = { reply: '本次回答', usage: { dailyRemaining: 3 }, context: {} }
+  const complete = await frontend(async () => eventReply(sse('done', compact)))
+  assert.deepEqual(await complete.streamAssistantChat({ input: 'question' }, options), compact)
+  const failure = await frontend(async () => new Response(sse('error', { error: { status: 422, code: 'assistant_refusal' } }), {
+    headers: { 'content-type': 'text/event-stream' },
+  }))
+  await assert.rejects(() => failure.streamAssistantChat({ input: 'question' }, options), {
+    code: 'assistant_refusal', status: 422, eventId: /^client_[a-f0-9]{24}$/,
+  })
+})
+
 test('停止流式回答会取消连接，即使网络层未主动取消读流', async () => {
   const controller = new AbortController()
   let sentSignal, cancelled = false

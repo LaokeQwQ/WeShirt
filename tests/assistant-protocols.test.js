@@ -4,7 +4,7 @@ import { Hono } from 'hono'
 import { readFile } from 'node:fs/promises'
 import { createMemoryStore } from '../packages/core/store.js'
 import { assistantConfig, patchAssistantConfig, callAssistant, discoverAssistantModels, prepareAssistantContext } from '../packages/core/assistant.js'
-import { registerAssistantRoutes, deleteAssistantUserData } from '../server/assistant.js'
+import { registerAssistantRoutes } from '../server/assistant.js'
 
 const base={enabled:true,endpoint:'https://provider.vendor.net/v1',apiKey:'fixture-key-only',model:'fixture-model'}
 const json=value=>new Response(JSON.stringify(value))
@@ -54,7 +54,7 @@ test('all protocol adapters reject unknown writes and cross-building tool argume
       if(mutation==='name')item.name='send_notification'
       else if(protocol==='anthropic')item.input.dormBuilding='foreign'
       else item.arguments='{"kind":"all","dormBuilding":"foreign"}'
-      await assert.rejects(callAssistant({config:assistantConfig({...base,protocol}),input:'x',getStatus:async()=>{queries++},fetchImpl:async()=>json(response)}),error=>['unsupported_tool','upstream_format'].includes(error.code))
+      await assert.rejects(callAssistant({config:assistantConfig({...base,protocol}),input:'x',getStatus:async()=>{queries++},fetchImpl:async()=>json(response)}),{code:'upstream_format',status:502})
       assert.equal(queries,0)
     }
   }
@@ -115,7 +115,11 @@ test('128k compression is deterministic, keeps the newest turn and signals incom
   assert.equal(context.messages.at(-1).content,'最后的问题');assert.match(context.summary,/可能不完整/)
   let request,reported
   await callAssistant({config:assistantConfig(base),history,input:'最后的问题',getStatus:async()=>({}),onContext:value=>{reported=value},fetchImpl:async(_,options)=>{request=options.body;return final.responses()}})
-  assert.ok(Buffer.byteLength(request)<128000);assert.equal(reported.compressed,true);assert.ok(request.includes('最后的问题'));assert.ok(request.includes('history_extract'))
+  assert.ok(Buffer.byteLength(request)<128000);assert.equal(reported.compressed,true)
+  const payload = JSON.parse(request)
+  assert.doesNotMatch(payload.instructions, /historyExtract/)
+  assert.equal(payload.input.at(-1).role, 'user')
+  assert.match(payload.input.at(-1).content, /historyExtract[\s\S]*最后的问题/)
 })
 
 function atomicFixture(){const rows=new Map();return{consistency:'linearizable',durable:true,async get(key){const row=rows.get(key);return row&&row.expiresAt>Date.now()?structuredClone(row):null},async compareAndSet(key,version,value,{expiresAt}){const row=rows.get(key);if((row?.version??null)!==version)return false;rows.set(key,{version:crypto.randomUUID(),value:structuredClone(value),expiresAt});return true}}}
@@ -123,22 +127,21 @@ async function fixture({store=createMemoryStore(),atomicStore,fetchImpl=async()=
   await store.put('user:one',{id:'one',dormBuilding:'guiyuan'});await store.put('user:two',{id:'two',dormBuilding:'liuyuan'})
   if(!await store.get('assistant:config',null))await store.put('assistant:config',assistantConfig(base))
   const app=new Hono();registerAssistantRoutes(app,{store,atomicStore,authenticate:c=>c.req.header('x-user'),checkAdmin:c=>c.req.header('x-admin')==='yes',getBoard:async()=>({board:{updatedAt:new Date().toISOString(),floors:[]}}),fetchImpl})
-  const req=async(path,body,user='one',admin=false)=>{const response=await app.request(path,{method:body===undefined?'GET':'PATCH',headers:{'content-type':'application/json','x-user':user,...(admin?{'x-admin':'yes'}:{})},...(body!==undefined?{body:JSON.stringify(body)}:{})});return{status:response.status,data:await response.json()}}
+  const req=async(path,body,user='one',admin=false)=>{const response=await app.request(path,{method:body===undefined?'GET':'PATCH',headers:{'content-type':'application/json','x-user':user,...(admin?{'x-admin':'yes'}:{})},...(body!==undefined?{body:JSON.stringify(body)}:{})});return{status:response.status,data:response.headers.get('content-type')?.includes('application/json')?await response.json():null}}
   const chat=async input=>{const response=await app.request('/api/assistant/chat',{method:'POST',headers:{'content-type':'application/json','x-user':'one'},body:JSON.stringify({input})});return{status:response.status,data:await response.json()}}
   return{store,req,chat}
 }
 
-test('user prompt copies can be edited and switched privately and cannot replace read-only instructions',async()=>{
-  const sent=[];const {store,req,chat}=await fixture({fetchImpl:async(_,options)=>{sent.push(JSON.parse(options.body));return final.responses()}})
-  const initial=await req('/api/assistant/preferences');assert.equal(initial.data.customized,false)
-  const profiles=[{id:'mine',name:'我的风格',text:'用户专属提示词'},{id:'second',name:'另一套',text:'另一套专属提示词'}]
-  assert.equal((await req('/api/assistant/preferences',{promptProfiles:profiles,activePromptId:'mine'})).status,200)
-  assert.equal((await req('/api/assistant/preferences',undefined,'two')).data.customized,false)
-  await chat('hi');assert.ok(sent.at(-1).instructions.includes('用户专属提示词'));assert.ok(sent.at(-1).instructions.includes('不能执行登记'))
-  await req('/api/assistant/preferences',{activePromptId:'second'});await chat('hi');assert.ok(sent.at(-1).instructions.includes('另一套专属提示词'))
-  assert.equal((await req('/api/assistant/preferences',{activePromptId:'missing'})).status,400)
-  await req('/api/assistant/preferences',{reset:true});assert.equal((await req('/api/assistant/preferences')).data.customized,false)
-  await req('/api/assistant/preferences',{promptProfiles:profiles,activePromptId:'mine'});await deleteAssistantUserData(store,'one');assert.equal(await store.get('assistant:preferences:one',null),null)
+test('personal prompt preferences are inaccessible and legacy text never reaches the model', async () => {
+  const sent = []
+  const { store, req, chat } = await fixture({ fetchImpl: async (_, options) => { sent.push(JSON.parse(options.body)); return final.responses() } })
+  const profiles = [{ id: 'mine', name: '我的风格', text: '用户专属提示词' }]
+  await store.put('assistant:preferences:one', { promptProfiles: profiles, activePromptId: 'mine' })
+  assert.equal((await req('/api/assistant/preferences')).status, 404)
+  assert.equal((await req('/api/assistant/preferences', { promptProfiles: profiles, activePromptId: 'mine' })).status, 404)
+  assert.equal((await chat('hi')).status, 200)
+  assert.match(sent[0].instructions, /不能执行登记/)
+  assert.doesNotMatch(JSON.stringify(sent[0]), /用户专属提示词/)
 })
 
 test('30/min default is enforced across instances including tool followups and quota outages fail closed',async()=>{
@@ -207,13 +210,12 @@ test('model discovery refuses destination changes before outbound traffic or cre
   assert.equal(same.status,200);assert.equal(requests,1)
 })
 
-test('built-in and own skills participate automatically without sending another user template',async()=>{
-  let instructions=''
-  const {store,chat}=await fixture({fetchImpl:async(_,options)=>{instructions=JSON.parse(options.body).instructions;return final.responses()}})
-  await store.put('assistant:skills:one',[{id:'own',title:'我的技能',prompt:'本人自动技能参考'}])
-  await store.put('assistant:skills:two',[{id:'foreign',title:'他人技能',prompt:'不可上传的其他用户技能'}])
-  await chat('现在能洗衣吗')
-  assert.ok(instructions.includes('本人自动技能参考'));assert.ok(instructions.includes('查询空闲'));assert.ok(instructions.includes('洗护建议'));assert.ok(instructions.includes('时间安排'));assert.equal(instructions.includes('不可上传的其他用户技能'),false)
-  const source=await readFile(new URL('../frontend/src/views/Assistant.vue',import.meta.url),'utf8')
-  assert.equal(source.includes('selectedSkill'),false)
+test('legacy personal skills are ignored while built-in read-only tools stay enabled', async () => {
+  let sent
+  const { store, chat } = await fixture({ fetchImpl: async (_, options) => { sent = JSON.parse(options.body); return final.responses() } })
+  await store.put('assistant:skills:one', [{ id: 'own', title: '我的技能', prompt: '本人自动技能参考' }])
+  await store.put('assistant:skills:two', [{ id: 'foreign', title: '他人技能', prompt: '不可上传的其他用户技能' }])
+  assert.equal((await chat('现在能洗衣吗')).status, 200)
+  assert.deepEqual(sent.tools.map(item => item.name), ['get_machine_status', 'get_my_laundry'])
+  assert.doesNotMatch(JSON.stringify(sent), /本人自动技能参考|不可上传的其他用户技能/)
 })

@@ -739,9 +739,24 @@ async function runSyncOnce(env, store, opts = {}) {
     const previousBoard = previousSnapshot?.board
     const previousMachines = new Map((previousBoard?.floors || []).flatMap(f=>f.machines).map(machine=>[String(machine.id),machine]))
     for (const machine of board.floors.flatMap(f=>f.machines)) {
-      const prior = previousMachines.get(String(machine.id))
+      const id = String(machine.id)
+      const prior = previousMachines.get(id)
       if (machine.state !== 'idle' || !prior) continue
       if (['occupied','abnormal','busy'].includes(prior.upstreamState || prior.state) && prior.availabilitySource !== 'user_report') {
+        const observed = Date.parse(board.updatedAt)
+        const previousEnd = Date.parse(prior.platformFinishAt || (!prior.estimated ? prior.finishAt : '') || '')
+        const lastCycle = previousSnapshot.cycleEvidence?.[id]
+        const currentCycle = cycleEvidence[id]
+        const sameCycle = !currentCycle.platformCycleKey || !lastCycle?.platformCycleKey || currentCycle.platformCycleKey === lastCycle.platformCycleKey
+        // An early idle sample cannot invalidate the known deadline or extend it.
+        if (sameCycle && previousEnd > observed) {
+          machine.state = prior.upstreamState || prior.state
+          machine.upstreamState = machine.state
+          machine.finishAt = new Date(previousEnd).toISOString()
+          machine.leftMin = Math.ceil((previousEnd - observed) / 60_000)
+          cycleEvidence[id] = { ...lastCycle, ...currentCycle }
+          continue
+        }
         machine.platformCompletionConfirmed = true
         machine.platformCompletionAt = board.updatedAt
       } else if (prior.platformCompletionConfirmed) {

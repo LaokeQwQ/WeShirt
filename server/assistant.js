@@ -1,7 +1,7 @@
 import { getSiteConfig } from './site.js'
-import { issueTicket, verifyTicket } from '../packages/core/auth.js'
+import { timingSafeEqual } from '../packages/core/auth.js'
 import { normalizeDormBuilding, dormBuildingName, resolveMachineDorm } from '../packages/core/buildings.js'
-import { ASSISTANT_LIMITS, AssistantError, BUILTIN_SKILLS, MACHINE_TOOL, READ_ONLY_TOOLS, validAssistantToolArgs, assistantConfig, publicAssistantConfig, patchAssistantConfig, validateSkill, beijingDay, pruneHistory, memoryHabits, machineStatus, callAssistant, readBoundedJson, plainObject, discoverAssistantModels, normalizePromptProfiles, deepSeekAssistant, assistantConversationId } from '../packages/core/assistant.js'
+import { ASSISTANT_LIMITS, AssistantError, MACHINE_TOOL, READ_ONLY_TOOLS, validAssistantToolArgs, assistantConfig, publicAssistantConfig, patchAssistantConfig, beijingDay, pruneHistory, memoryHabits, machineStatus, callAssistant, readBoundedJson, plainObject, discoverAssistantModels, deepSeekAssistant, assistantConversationId } from '../packages/core/assistant.js'
 import { mobileDigest } from '../packages/core/mobile-auth.js'
 import { logEvent } from '../packages/core/auditlog.js'
 import { getUserPermissions } from '../packages/core/permissions.js'
@@ -46,6 +46,10 @@ const memoryKey = (id) => `assistant:memory:${id}`
 const historyKey = (id) => `assistant:history:${id}`
 const skillsKey = (id) => `assistant:skills:${id}`
 const preferencesKey = (id) => `assistant:preferences:${id}`
+const mcpCredentialKey = (id) => `assistant:mcp-credential:${id}`
+const mcpProtocolVersions = ['2025-11-25', '2025-06-18', '2025-03-26']
+const mcpResetsPerMonth = 5
+const mcpSecret = () => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(18)))).replace(/\+/g, '-').replace(/\//g, '_')
 const emptyMemory = () => ({ enabled: false, note: '', since: 0 })
 
 async function locked(store, key, action) {
@@ -133,19 +137,35 @@ export async function pruneAssistantStorage(store, now = Date.now()) {
 }
 
 export async function deleteAssistantUserData(store, userId) {
-  for (const key of [memoryKey(userId), historyKey(userId), skillsKey(userId), preferencesKey(userId), `assistant:usage:${userId}`, `assistant:mcp:${userId}`]) await store.del(key)
+  for (const key of [memoryKey(userId), historyKey(userId), skillsKey(userId), preferencesKey(userId), mcpCredentialKey(userId), `assistant:usage:${userId}`, `assistant:mcp:${userId}`]) await store.del(key)
 }
 
 /** All identity and board access is resolved server-side; clients cannot pass a user or building. */
 export function registerAssistantRoutes(app, { store, env = {}, authenticate, checkAdmin, getBoard, fetchImpl = globalThis.fetch, atomicStore }) {
   const refusals = assistantRefusalGuard(store, atomicStore)
-  async function userFor(c) {
-    const identity = await authenticate(c)
-    const id = typeof identity === 'string' ? identity : identity?.id || identity?.userId
+  async function activeUser(id) {
     if (!id || typeof id !== 'string') throw new AssistantError('unauthorized', '请先登录', 401)
     const user = await store.get(`user:${id}`, null)
     if (!user || user.disabled || user.blocked) throw new AssistantError('unauthorized', '账号不可用，请重新登录', 401)
     return { ...user, id }
+  }
+  async function userFor(c) {
+    const identity = await authenticate(c)
+    return activeUser(typeof identity === 'string' ? identity : identity?.id || identity?.userId)
+  }
+  const credentialStatus = (record, month) => ({
+    issued: Boolean(record?.digest),
+    resetsRemaining: mcpResetsPerMonth - (record?.month === month ? Number(record.resets) || 0 : 0),
+  })
+  async function mcpUserFor(c) {
+    const token = c.req.header('authorization')?.match(/^Bearer (ws_mcp\.[A-Za-z0-9_-]{1,80}\.[A-Za-z0-9_-]{24})$/i)?.[1]
+    if (!token) throw new AssistantError('unauthorized', '需要个人 MCP Bearer', 401)
+    const id = token.split('.')[1]
+    const record = await store.get(mcpCredentialKey(id), null)
+    if (!record?.digest || !timingSafeEqual(record.digest, await mobileDigest(token))) {
+      throw new AssistantError('unauthorized', 'MCP Bearer 无效', 401)
+    }
+    return activeUser(id)
   }
   const loadConfig = async () => assistantConfig(await store.get(configKey, {}), env)
   const quotaKey = async id => 'mobile:limit:assistant:' + await mobileDigest(id)
@@ -195,19 +215,9 @@ export function registerAssistantRoutes(app, { store, env = {}, authenticate, ch
       try{const row=await atomicStore.get(key);if(row?.value?.owner===owner)await atomicStore.compareAndSet(key,row.version,{owner:'',until:0},{expiresAt:Date.now()+1000})}catch{/* The bounded lease expires even if a release fails. */}
     }
   }
-  async function readPreferences(user,config) {
-    const saved = await store.get(preferencesKey(user.id),null)
-    let promptProfiles
-    try { promptProfiles = saved ? normalizePromptProfiles(saved.promptProfiles) : config.promptProfiles } catch { promptProfiles = config.promptProfiles }
-    return {promptProfiles,activePromptId:promptProfiles.some(row=>row.id===saved?.activePromptId) ? saved.activePromptId : promptProfiles.some(row=>row.id===config.activePromptId) ? config.activePromptId : promptProfiles[0].id,customized:!!saved}
-  }
   const wrap = (action) => async (c) => {
     try { return await action(c) }
     catch (error) { if (!(error instanceof AssistantError)) recordRequestFailure(c, error); return fail(error) }
-  }
-  const ownSkills = async (id) => {
-    const data = await store.get(skillsKey(id), [])
-    return (Array.isArray(data) ? data : []).slice(0, 20)
   }
   async function statusFor(user, kind) {
     const catalog = (await getSiteConfig(store)).buildings
@@ -301,21 +311,6 @@ export function registerAssistantRoutes(app, { store, env = {}, authenticate, ch
     const config=patchAssistantConfig({...current,enabled:false},body)
     return locked(store,'assistant:models',async()=>json(await discoverAssistantModels({config,fetchImpl,resolveHost:env.ASSISTANT_RESOLVE_HOST})))
   }))
-  app.get('/api/assistant/preferences',wrap(async c=>json(await readPreferences(await userFor(c),await loadConfig()))))
-  app.patch('/api/assistant/preferences',wrap(async c=>{
-    const user=await userFor(c),body=await readBody(c)
-    if(Object.keys(body).some(key=>!['promptProfiles','activePromptId','reset'].includes(key)) || own(body,'reset') && typeof body.reset!=='boolean')throw new AssistantError('bad_param','提示词设置无效')
-    return locked(store,`preferences:${user.id}`,async()=>{
-      const config=await loadConfig()
-      if(body.reset===true){await store.del(preferencesKey(user.id));return json(await readPreferences(user,config))}
-      const current=await readPreferences(user,config)
-      const promptProfiles=own(body,'promptProfiles') ? normalizePromptProfiles(body.promptProfiles) : current.promptProfiles
-      const activePromptId=body.activePromptId ?? current.activePromptId
-      if(!promptProfiles.some(row=>row.id===activePromptId))throw new AssistantError('bad_param','请选择存在的提示词')
-      await store.put(preferencesKey(user.id),{promptProfiles,activePromptId})
-      return json({promptProfiles,activePromptId,customized:true})
-    })
-  }))
   app.get('/api/assistant/status', wrap(async (c) => {
     const user = await userFor(c)
     const [site, config, memory] = await Promise.all([
@@ -324,7 +319,7 @@ export function registerAssistantRoutes(app, { store, env = {}, authenticate, ch
     const [usage, blockedUntil] = await Promise.all([readUsage(user.id,config), refusals.blockedUntil(user.id)])
     const catalog = site.buildings
     const ready = publicAssistantConfig(config).ready
-    return json({ enabled: config.enabled, ready, imageInputReady: ready, voiceRecognitionReady: Boolean(deepSeekSpeechKey(config, env)), deepThinkingAvailable: deepSeekAssistant(config), blockedUntil: blockedUntil ? new Date(blockedUntil).toISOString() : null, dormBuilding: normalizeDormBuilding(user.dormBuilding, catalog), buildingName: dormBuildingName(user.dormBuilding, catalog), usage: visibleUsage(usage), limits: { input: ASSISTANT_LIMITS.input, history: ASSISTANT_LIMITS.history, retentionDays: 14,context:128000,minuteHardLimit:30 },skillsEnabled:true,mcpEnabled:true,readonlyTools:READ_ONLY_TOOLS.map(tool => tool.name), memoryEnabled: cleanMemory(memory).enabled })
+    return json({ enabled: config.enabled, ready, imageInputReady: ready, voiceRecognitionReady: Boolean(deepSeekSpeechKey(config, env)), deepThinkingAvailable: deepSeekAssistant(config), blockedUntil: blockedUntil ? new Date(blockedUntil).toISOString() : null, dormBuilding: normalizeDormBuilding(user.dormBuilding, catalog), buildingName: dormBuildingName(user.dormBuilding, catalog), usage: visibleUsage(usage), limits: { input: ASSISTANT_LIMITS.input, history: ASSISTANT_LIMITS.history, retentionDays: 14,context:128000,minuteHardLimit:30 },skillsEnabled:false,mcpEnabled:true,readonlyTools:READ_ONLY_TOOLS.map(tool => tool.name), memoryEnabled: cleanMemory(memory).enabled })
   }))
   app.post('/api/assistant/transcribe', wrap(async c => {
     const user = await userFor(c)
@@ -338,6 +333,23 @@ export function registerAssistantRoutes(app, { store, env = {}, authenticate, ch
       await reserveRequest(user.id, config, true)
       return json(await transcribeSpeech(bytes, key, { fetchImpl, signal: c.req.raw.signal }))
     })
+  }))
+  app.get('/api/assistant/mcp-token', wrap(async c => {
+    const user = await userFor(c)
+    return json(credentialStatus(await store.get(mcpCredentialKey(user.id), null), beijingDay().slice(0, 7)))
+  }))
+  app.post('/api/assistant/mcp-token', wrap(async c => {
+    const user = await userFor(c)
+    return locked(store, `mcp-credential:${user.id}`, () => withChatLease(`mcp-credential:${user.id}`, async () => {
+      const month = beijingDay().slice(0, 7)
+      const key = mcpCredentialKey(user.id)
+      const previous = credentialStatus(await store.get(key, null), month)
+      if (previous.issued && previous.resetsRemaining <= 0) throw new AssistantError('mcp_reset_limit', '本月已重置 5 次，请下月再试', 429)
+      const token = `ws_mcp.${user.id}.${mcpSecret()}`
+      const next = { digest: await mobileDigest(token), month, resets: mcpResetsPerMonth - previous.resetsRemaining + Number(previous.issued) }
+      await store.put(key, next)
+      return json({ token, ...credentialStatus(next, month) })
+    }))
   }))
   app.get('/api/assistant/history', wrap(async (c) => json({ messages: await readHistory(await userFor(c)) })))
   app.delete('/api/assistant/history', wrap(async (c) => {
@@ -360,56 +372,13 @@ export function registerAssistantRoutes(app, { store, env = {}, authenticate, ch
     const user = await userFor(c)
     return locked(store, `memory:${user.id}`, async () => { const next = { enabled: false, note: '', since: Date.now() }; await store.put(memoryKey(user.id), next); return json({ ...next, habits: null }) })
   }))
-  app.get('/api/assistant/skills', wrap(async (c) => {
-    const user = await userFor(c)
-    return json({ skills: [...BUILTIN_SKILLS, ...await ownSkills(user.id)] })
-  }))
-  async function saveSkill(user, value) {
-    const clean = validateSkill(value)
-    return locked(store, `skills:${user.id}`, async () => {
-      const skills = await ownSkills(user.id)
-      if (skills.length >= 20) throw new AssistantError('skill_limit', '最多保存 20 个自定义 Skill', 409)
-      const skill = { ...clean, id: 'skill-' + crypto.randomUUID(), builtin: false }
-      await store.put(skillsKey(user.id), [...skills, skill])
-      return json({ skill }, 201)
-    })
-  }
-  app.post('/api/assistant/skills', wrap(async (c) => saveSkill(await userFor(c), await readBody(c))))
-  app.delete('/api/assistant/skills/:id', wrap(async (c) => {
-    const user = await userFor(c)
-    return locked(store, `skills:${user.id}`, async () => {
-      const skills = await ownSkills(user.id)
-      const next = skills.filter((skill) => skill.id !== c.req.param('id'))
-      if (next.length === skills.length) throw new AssistantError('not_found', '此自定义 Skill 不存在', 404)
-      await store.put(skillsKey(user.id), next)
-      return json({ ok: true })
-    })
-  }))
-  app.post('/api/assistant/skills/:id/share', wrap(async (c) => {
-    const user = await userFor(c)
-    const skill = [...BUILTIN_SKILLS, ...await ownSkills(user.id)].find((s) => s.id === c.req.param('id'))
-    if (!skill) throw new AssistantError('not_found', '此 Skill 不存在', 404)
-    const secret = String(env.AUTH_SECRET || '')
-    if (secret.length < 16) throw new AssistantError('not_configured', '分享功能暂未配置', 503)
-    const expiresAt = Date.now() + 7 * 86400000
-    const ticket = await issueTicket({ type: 'assistant_skill', skill: validateSkill(skill), exp: expiresAt }, secret)
-    return json({ ticket, expiresAt })
-  }))
-  app.post('/api/assistant/skills/import', wrap(async (c) => {
-    const user = await userFor(c)
-    const body = await readBody(c)
-    if (typeof body.ticket !== 'string' || body.ticket.length > 10000 || String(env.AUTH_SECRET || '').length < 16) throw new AssistantError('bad_ticket', '分享码无效或已过期')
-    const data = await verifyTicket(body.ticket, env.AUTH_SECRET)
-    if (data?.type !== 'assistant_skill') throw new AssistantError('bad_ticket', '分享码无效或已过期')
-    return saveSkill(user, data.skill)
-  }))
   const chat = (streaming) => wrap(async (c) => {
     const user = await userFor(c)
     const body = await readBody(c, ASSISTANT_PHOTO_BODY_BYTES)
     if (Object.keys(body).some(key => !['input', 'skillId', 'conversationId', 'photoData', 'deepThink'].includes(key))
       || (own(body, 'deepThink') && typeof body.deepThink !== 'boolean')
       || own(body, 'input') && (typeof body.input !== 'string' || body.input.length > ASSISTANT_LIMITS.input || body.input.includes('\0'))
-      || body.skillId != null && (typeof body.skillId !== 'string' || body.skillId.length > 100)) {
+      || body.skillId != null) {
       throw new AssistantError('bad_param', '请输入 1 至 1000 字的问题或上传照片')
     }
     const photoData = own(body, 'photoData') ? normalizeAssistantPhoto(body.photoData) : null
@@ -420,8 +389,6 @@ export function registerAssistantRoutes(app, { store, env = {}, authenticate, ch
     const config = await loadConfig()
     if (!publicAssistantConfig(config).ready) throw new AssistantError('not_configured', 'AI 助手暂未启用，请先使用看板查询', 503)
     if (!normalizeDormBuilding(user.dormBuilding,(await getSiteConfig(store)).buildings)) throw new AssistantError('building_required', '请先在设置中绑定住宿楼', 409)
-    const skill = body.skillId ? [...BUILTIN_SKILLS, ...await ownSkills(user.id)].find((s) => s.id === body.skillId) : null
-    if (body.skillId && !skill) throw new AssistantError('not_found', '所选 Skill 不存在', 404)
     const generate = (streamOptions = {}) => locked(store, `chat:${user.id}`, () => withChatLease(user.id, async () => {
       const signal = streamOptions.signal
       if (signal?.aborted) throw new AssistantError('cancelled', '已停止生成', 499)
@@ -431,11 +398,9 @@ export function registerAssistantRoutes(app, { store, env = {}, authenticate, ch
       if (!usage.dailyRemaining || !usage.minuteRemaining) throw new AssistantError('rate_limit', !usage.dailyRemaining ? '今日 AI 额度已用完，明天再来' : '本分钟模型请求已达上限，请稍后重试', 429)
       const memory = await readMemory(user)
       const savedHistory = await readHistory(user, true)
-      const history = conversationId ? savedHistory.filter(message => message.conversationId === conversationId) : savedHistory
-      const preferences = await readPreferences(user,config)
-      const prompt = preferences.promptProfiles.find(row=>row.id===preferences.activePromptId)?.text
+      const history = conversationId ? savedHistory.filter(message => message.conversationId === conversationId) : []
       let first = true, context = null
-      const reply = await callAssistant({ config, input, photoData, deepThink:body.deepThink === true, history, skill, skills:[...BUILTIN_SKILLS,...await ownSkills(user.id)], prompt, memory: memory.enabled ? { note: memory.note, habits: memory.habits } : null, getStatus: (kind) => statusFor(user, kind), getOwnLaundry: scope => ownLaundryFor(user, scope), fetchImpl, resolveHost: env.ASSISTANT_RESOLVE_HOST,
+      const reply = await callAssistant({ config, input, photoData, deepThink:body.deepThink === true, history, memory: memory.enabled ? { note: memory.note, habits: memory.habits } : null, getStatus: (kind) => statusFor(user, kind), getOwnLaundry: scope => ownLaundryFor(user, scope), fetchImpl, resolveHost: env.ASSISTANT_RESOLVE_HOST,
         beforeRequest:async()=>{usage=await reserveRequest(user.id,config,first);first=false},onContext:value=>{context=value},
         ...streamOptions, ...(streaming ? { timeoutMs: STREAM_TIMEOUT_MS } : {}) }).catch(async error => {
         if (error?.code !== 'assistant_refusal') throw error
@@ -449,7 +414,7 @@ export function registerAssistantRoutes(app, { store, env = {}, authenticate, ch
       const scope = conversationId ? { conversationId } : {}
       const messages = pruneHistory([...savedHistory, { role: 'user', content: input, at, ...scope }, { role: 'assistant', content: reply, at, ...scope }], Date.now(), { keepConversation: true })
       await store.put(historyKey(user.id), messages)
-      return { reply, messages: pruneHistory(conversationId ? messages.filter(message => message.conversationId === conversationId) : messages), context, usage: visibleUsage(usage) }
+      return { reply, messages: pruneHistory(conversationId ? messages.filter(message => message.conversationId === conversationId) : messages.slice(-2)), context, usage: visibleUsage(usage) }
     }, streaming ? STREAM_LEASE_MS : undefined))
     if (streaming) return chatStream(c, store, generate)
     try { return json(await generate()) }
@@ -462,10 +427,24 @@ export function registerAssistantRoutes(app, { store, env = {}, authenticate, ch
   app.post('/api/assistant/chat', chat(false))
   app.post('/api/assistant/chat/stream', chat(true))
 
+  const authenticateMcp = async c => {
+    const origin = c.req.header('origin')
+    if (origin && origin !== new URL(c.req.url).origin) throw new AssistantError('forbidden', 'Origin is not allowed', 403)
+    return mcpUserFor(c)
+  }
+  app.get('/api/mcp', async c => {
+    try {
+      await authenticateMcp(c)
+      return new Response(null, { status: 405, headers: { Allow: 'POST', 'Cache-Control': 'no-store' } })
+    } catch (error) {
+      if (error?.status === 401) return json({ jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Unauthorized' } }, 401, { 'WWW-Authenticate': 'Bearer realm="WeShirt MCP"' })
+      return rpcError(null, error?.status === 403 ? -32003 : -32603, error?.status === 403 ? 'Forbidden' : 'Internal error', error?.status === 403 ? 403 : 500)
+    }
+  })
   app.post('/api/mcp', async (c) => {
     let id = null
     try {
-      const user = await userFor(c)
+      const user = await authenticateMcp(c)
       const until = await refusals.blockedUntil(user.id)
       if (until) return rpcError(null, -32003, speechOrChatBlocked(until).message, 403)
       let body
@@ -473,18 +452,19 @@ export function registerAssistantRoutes(app, { store, env = {}, authenticate, ch
       if (body.jsonrpc !== '2.0' || typeof body.method !== 'string' || (own(body, 'id') && body.id !== null && typeof body.id !== 'string' && !(typeof body.id === 'number' && Number.isFinite(body.id)))) return rpcError(null, -32600, 'Invalid Request', 400)
       id = own(body, 'id') ? body.id : null
       const protocol = c.req.header('MCP-Protocol-Version')
-      if (protocol && protocol !== '2025-06-18') return rpcError(id, -32600, 'Unsupported protocol version', 400)
+      if (protocol && !mcpProtocolVersions.includes(protocol)) return rpcError(id, -32600, 'Unsupported protocol version', 400)
       return await locked(store, `mcp:${user.id}`, async () => {
         const minute = Math.floor(Date.now() / 60000)
         const previous = await store.get(`assistant:mcp:${user.id}`, {})
         const count = previous?.minute === minute ? Number(previous.count) || 0 : 0
         if (count >= 20) return rpcError(id, -32029, 'Too many requests', 429)
         await store.put(`assistant:mcp:${user.id}`, { minute, count: count + 1 })
-        if (!own(body, 'id')) return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } })
+        if (!own(body, 'id')) return new Response(null, { status: 202, headers: { 'Cache-Control': 'no-store' } })
         let result
         if (body.method === 'initialize') {
           if (!plainObject(body.params) || typeof body.params.protocolVersion !== 'string' || !plainObject(body.params.capabilities) || !plainObject(body.params.clientInfo) || typeof body.params.clientInfo.name !== 'string' || typeof body.params.clientInfo.version !== 'string') return rpcError(id, -32602, 'Invalid initialize params')
-          result = { protocolVersion: '2025-06-18', capabilities: { tools: { listChanged: false } }, serverInfo: { name: 'weshirt-readonly', version: '1.0.0' } }
+          const version = mcpProtocolVersions.includes(body.params.protocolVersion) ? body.params.protocolVersion : mcpProtocolVersions[0]
+          result = { protocolVersion: version, capabilities: { tools: { listChanged: false } }, serverInfo: { name: 'weshirt-readonly', version: '1.1.0' } }
         } else if (body.method === 'ping') result = {}
         else if (body.method === 'tools/list') result = { tools: READ_ONLY_TOOLS.map(tool => ({ name: tool.name, description: tool.description, inputSchema: tool.parameters, annotations: { title: tool === MACHINE_TOOL ? '当前住宿楼机器状态' : '本人的洗衣记录', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } })) }
         else if (body.method === 'tools/call') {
@@ -500,6 +480,8 @@ export function registerAssistantRoutes(app, { store, env = {}, authenticate, ch
         return json({ jsonrpc: '2.0', id, result })
       })
     } catch (error) {
+      if (error?.status === 401) return json({ jsonrpc: '2.0', id, error: { code: -32001, message: 'Unauthorized' } }, 401, { 'WWW-Authenticate': 'Bearer realm="WeShirt MCP"' })
+      if (error?.status === 403) return rpcError(id, -32003, 'Forbidden', 403)
       return rpcError(id, error?.status === 401 ? -32001 : error?.status === 429 ? -32029 : -32603, error?.status === 401 ? 'Unauthorized' : error?.status === 429 ? 'Too many requests' : 'Internal error', error?.status === 401 ? 401 : error?.status === 429 ? 429 : 500)
     }
   })

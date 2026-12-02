@@ -16,14 +16,14 @@ export function buildLiuyuanEnvironment(scene, makeTileTexture) {
   }
 
   const floor = tiledPlane(width, depth, [width / 2.15, depth / 2.15], {
-    base: [207, 195, 172], grout: '#ac9e85', vary: 3, roughness: 0.33,
+    base: [172, 150, 110], grout: '#3a3026', vary: 9, roughness: 0.33,
   })
   floor.rotation.x = -Math.PI / 2
   floor.position.set(0, 0, center)
 
   // Front-side wall surfaces leave the room visible during a full orbit.
   const wall = tiledPlane(depth, height, [depth / 2.56, height / 1.72], {
-    base: [200, 188, 162], grout: '#b0a58e', vary: 3, roughness: 0.38,
+    base: [188, 172, 136], grout: '#4a4234', vary: 8, roughness: 0.38,
   })
   wall.rotation.y = Math.PI / 2
   wall.position.set(-width / 2, height / 2, center)
@@ -32,7 +32,7 @@ export function buildLiuyuanEnvironment(scene, makeTileTexture) {
   rightWall.rotation.y = -Math.PI / 2
   scene.add(rightWall)
 
-  const ceiling = new THREE.Mesh(new THREE.PlaneGeometry(width, depth), new THREE.MeshStandardMaterial({ color: 0xe0dcd0, roughness: 0.64 }))
+  const ceiling = new THREE.Mesh(new THREE.PlaneGeometry(width, depth), new THREE.MeshStandardMaterial({ color: 0x4a4e56, roughness: 0.64 }))
   ceiling.rotation.x = Math.PI / 2
   ceiling.position.set(0, height, center)
   scene.add(ceiling)

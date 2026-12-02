@@ -17,9 +17,20 @@ async function fixture(options = {}) {
   registerAssistantRoutes(app, { store, env: options.env ?? env, authenticate: async (c) => c.req.header('x-user'), checkAdmin: async (c) => c.req.header('x-admin') === 'yes', getBoard: options.getBoard || (async () => board), fetchImpl: options.fetchImpl || (async () => result()) })
   async function req(path, body, method = body === undefined ? 'GET' : 'POST', user = 'u_a', admin = false) {
     const response = await app.request(path, { method, headers: { ...(user ? { 'x-user': user } : {}), ...(admin ? { 'x-admin': 'yes' } : {}), ...(body !== undefined ? { 'content-type': 'application/json' } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) })
-    return { status: response.status, data: response.status === 204 ? null : await response.json() }
+    const data = response.headers.get('content-type')?.includes('application/json') ? await response.json() : null
+    return { status: response.status, data }
   }
-  return { store, app, req }
+  const issueMcp = (user = 'u_a') => req('/api/assistant/mcp-token', undefined, 'POST', user)
+  return { store, app, req, issueMcp }
+}
+
+async function mcpRequest(app, token, body) {
+  const response = await app.request('/api/mcp', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify(body),
+  })
+  return { status: response.status, data: response.status === 202 ? null : await response.json(), headers: response.headers }
 }
 
 test('chat requires real stored identity, enabled configuration and bound dorm; no outbound call when closed', async () => {
@@ -48,10 +59,13 @@ test('admin config is protected, write-only key updates preserve existing and in
   assert.equal((await req('/api/admin/assistant', undefined, 'GET', 'u_a', true)).data.apiKey, undefined)
 })
 
-test('input and skill identity validated before consuming quota', async () => {
+test('invalid input and client-selected skills are rejected before quota is consumed', async () => {
   const { req, store } = await fixture()
-  for (const body of [{ input: '' }, { input: 'a'.repeat(1001) }, { input: 'hi', userId: 'u_b' }, { input: 'hi', skillId: 'someone-elses-skill' }]) assert.ok([400, 404].includes((await req('/api/assistant/chat', body)).status))
+  for (const body of [{ input: '' }, { input: 'a'.repeat(1001) }, { input: 'hi', userId: 'u_b' }, { input: 'hi', skillId: 'builtin-idle' }, { input: 'hi', skillId: '' }]) {
+    assert.equal((await req('/api/assistant/chat', body)).status, 400)
+  }
   assert.equal(await store.get('assistant:usage:u_a', null), null)
+  assert.equal((await req('/api/assistant/chat', { input: 'hi', skillId: null })).status, 200)
 })
 
 test('daily count persists across router recreation; minute rate and daily bound enforced separately', async () => {
@@ -99,11 +113,14 @@ test('memory is opt in, own tasks only, disabled note excluded from model, delet
   assert.equal((await req('/api/assistant/memory')).data.habits.count, 1)
   assert.equal((await req('/api/assistant/memory', undefined, 'GET', 'u_b')).data.note, '')
   await req('/api/assistant/chat', { input: '建议' })
-  assert.ok(payloads[0].instructions.includes('私密备注'))
-  assert.equal(payloads[0].instructions.includes('不能上传的其他用户'), false)
+  assert.doesNotMatch(payloads[0].instructions, /私密备注/)
+  assert.equal(payloads[0].input.at(-1).role, 'user')
+  assert.match(payloads[0].input.at(-1).content, /附加参考资料.*私密备注/)
+  assert.doesNotMatch(JSON.stringify(payloads[0]), /不能上传的其他用户/)
   await req('/api/assistant/memory', { enabled: false }, 'PATCH')
   await req('/api/assistant/chat', { input: '建议' })
-  assert.equal(payloads[1].instructions.includes('私密备注'), false)
+  assert.equal(payloads[1].instructions, payloads[0].instructions)
+  assert.doesNotMatch(JSON.stringify(payloads[1]), /私密备注/)
   assert.equal((await req('/api/assistant/memory', { note: 'x'.repeat(501) }, 'PATCH')).status, 400)
   await req('/api/assistant/memory', undefined, 'DELETE')
   await req('/api/assistant/memory', { enabled: true }, 'PATCH')
@@ -122,32 +139,29 @@ test('tool can only see current bound dorm and sends no other occupant data', as
   assert.equal(output.output.includes('不能上传的其他用户'), false)
 })
 
-test('custom skill sharing contains template only, signed import creates owned copy, foreign delete denied', async () => {
+test('custom skill listing, writing, sharing and importing routes are unavailable', async () => {
   const { req } = await fixture()
-  const created = await req('/api/assistant/skills', { title: '午后安排', description: '', prompt: '安排午后洗衣', command: 'not executable' })
-  assert.equal(created.status, 201)
-  assert.equal(created.data.skill.command, undefined)
-  const id = created.data.skill.id
-  assert.equal((await req('/api/assistant/skills/' + id, undefined, 'DELETE', 'u_b')).status, 404)
-  const shared = await req('/api/assistant/skills/' + id + '/share', {})
-  const imported = await req('/api/assistant/skills/import', { ticket: shared.data.ticket }, 'POST', 'u_b')
-  assert.equal(imported.status, 201)
-  assert.notEqual(imported.data.skill.id, id)
-  assert.equal(imported.data.skill.prompt, '安排午后洗衣')
-  assert.equal((await req('/api/assistant/skills/import', { ticket: shared.data.ticket + 'tampered' })).status, 400)
-  assert.equal((await req('/api/assistant/skills/' + id, undefined, 'DELETE')).status, 200)
+  assert.equal((await req('/api/assistant/skills')).status, 404)
+  assert.equal((await req('/api/assistant/skills', { title: '午后安排', prompt: '安排午后洗衣' })).status, 404)
+  assert.equal((await req('/api/assistant/skills/old-id', undefined, 'DELETE')).status, 404)
+  assert.equal((await req('/api/assistant/skills/old-id/share', {})).status, 404)
+  assert.equal((await req('/api/assistant/skills/import', { ticket: 'fixture' })).status, 404)
 })
 
-test('history is own-only, input context keeps recent rounds within the budget and inactive account cleanup removes expired data', async () => {
+test('omitting the conversation ID starts a new turn and keeps saved archive access and expiry', async () => {
   let sent
   const { req, store } = await fixture({ fetchImpl: async (_, options) => { sent = JSON.parse(options.body); return result() } })
   const at = new Date().toISOString()
-  await store.put('assistant:history:u_a', Array.from({ length: 20 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: String(i), at })))
+  await store.put('assistant:history:u_a', Array.from({ length: 20 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: `旧消息 ${i}`, at })))
   await store.put('assistant:history:u_b', [{ role: 'user', content: 'other-secret', at }])
-  await req('/api/assistant/chat', { input: 'new' })
-  assert.equal(sent.input.length, 21)
-  assert.equal(JSON.stringify(sent).includes('other-secret'), false)
-  assert.equal((await req('/api/assistant/history')).data.messages.length, 22)
+  const turn = await req('/api/assistant/chat', { input: 'new' })
+  assert.equal(turn.status, 200)
+  assert.deepEqual(sent.input, [{ role: 'user', content: 'new' }])
+  assert.deepEqual(turn.data.messages.map(message => message.content), ['new', '洗衣建议'])
+  const archive = (await req('/api/assistant/history')).data.messages
+  assert.equal(archive.length, 22)
+  assert.equal(archive[0].content, '旧消息 0')
+  assert.doesNotMatch(JSON.stringify(archive), /other-secret/)
   await store.put('assistant:history:inactive', [{ role: 'user', content: 'expired', at: '2000-01-01T00:00:00Z' }])
   assert.equal((await pruneAssistantStorage(store)).pruned, 1)
   assert.equal(await store.get('assistant:history:inactive', null), null)
@@ -200,16 +214,69 @@ test('new visits isolate old chat from both model and stream reply while the sav
   assert.equal((await pruneAssistantStorage(store)).pruned, 0)
 })
 
+test('MCP issues one-time credentials, revokes them on each reset, and restores the quota by Beijing month', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-30T15:59:58Z') })
+  const { app, req, issueMcp, store } = await fixture()
+  const tools = { jsonrpc: '2.0', id: 1, method: 'tools/list' }
+  const status = async (user = 'u_a') => (await req('/api/assistant/mcp-token', undefined, 'GET', user)).data
+
+  const missing = await mcpRequest(app, null, tools)
+  assert.equal(missing.status, 401)
+  assert.equal(missing.data.error.code, -32001)
+  assert.match(missing.headers.get('www-authenticate'), /^Bearer\b/)
+  assert.equal((await app.request('/api/mcp')).status, 401)
+  assert.equal((await issueMcp(null)).status, 401)
+  assert.deepEqual(await status(), { issued: false, resetsRemaining: 5 })
+
+  const initial = await issueMcp()
+  assert.equal(initial.status, 200)
+  let { token } = initial.data
+  assert.match(token, /^ws_mcp\./)
+  assert.equal(initial.data.resetsRemaining, 5)
+  assert.equal((await mcpRequest(app, token, tools)).status, 200)
+  assert.deepEqual(await status(), { issued: true, resetsRemaining: 5 })
+  assert.deepEqual(await status('u_b'), { issued: false, resetsRemaining: 5 })
+  assert.ok(!(JSON.stringify(await store.get('assistant:mcp-credential:u_a')).includes(token)))
+
+  for (let remaining = 4; remaining >= 0; remaining--) {
+    const rotated = await issueMcp()
+    assert.equal(rotated.status, 200)
+    assert.equal(rotated.data.resetsRemaining, remaining)
+    assert.notEqual(rotated.data.token, token)
+    assert.equal((await mcpRequest(app, token, tools)).status, 401)
+    token = rotated.data.token
+    assert.equal((await mcpRequest(app, token, tools)).status, 200)
+    assert.deepEqual(await status(), { issued: true, resetsRemaining: remaining })
+  }
+  const limited = await issueMcp()
+  assert.equal(limited.status, 429)
+  assert.equal(limited.data.error.code, 'mcp_reset_limit')
+  assert.equal((await mcpRequest(app, token, tools)).status, 200)
+
+  t.mock.timers.setTime(Date.parse('2026-11-30T16:00:00Z'))
+  assert.deepEqual(await status(), { issued: true, resetsRemaining: 5 })
+  assert.equal((await mcpRequest(app, token, tools)).status, 200)
+  const nextMonth = await issueMcp()
+  assert.equal(nextMonth.status, 200)
+  assert.equal(nextMonth.data.resetsRemaining, 4)
+  assert.equal((await mcpRequest(app, token, tools)).status, 401)
+  assert.equal((await mcpRequest(app, nextMonth.data.token, tools)).status, 200)
+  await deleteAssistantUserData(store, 'u_a')
+  assert.equal((await mcpRequest(app, nextMonth.data.token, tools)).status, 401)
+})
+
 test('MCP initializes and advertises readonly tools independent of LLM configuration', async () => {
-  const { req } = await fixture({ env: {} })
-  const initialized = await req('/api/mcp', { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } } })
+  const { app, issueMcp } = await fixture({ env: {} })
+  const { data: { token } } = await issueMcp()
+  const rpc = body => mcpRequest(app, token, body)
+  const initialized = await rpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } } })
   assert.equal(initialized.data.result.protocolVersion, '2025-06-18')
   assert.ok(initialized.data.result.capabilities.tools)
-  assert.equal((await req('/api/mcp', { jsonrpc: '2.0', method: 'notifications/initialized' })).status, 204)
-  const tools = await req('/api/mcp', { jsonrpc: '2.0', id: 2, method: 'tools/list' })
+  assert.equal((await rpc({ jsonrpc: '2.0', method: 'notifications/initialized' })).status, 202)
+  const tools = await rpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' })
   assert.deepEqual(tools.data.result.tools.map(tool => tool.name), ['get_machine_status', 'get_my_laundry'])
   assert.ok(tools.data.result.tools.every(tool => tool.annotations.readOnlyHint === true))
-  const called = await req('/api/mcp', { jsonrpc: '2.0', id: 'call', method: 'tools/call', params: { name: 'get_machine_status', arguments: { kind: 'all' } } })
+  const called = await rpc({ jsonrpc: '2.0', id: 'call', method: 'tools/call', params: { name: 'get_machine_status', arguments: { kind: 'all' } } })
   const status = JSON.parse(called.data.result.content[0].text)
   assert.equal(status.dormBuilding, 'guiyuan')
   assert.equal(status.machines.length, 1)
@@ -219,7 +286,7 @@ test('MCP own laundry separates current and retained history, honoring scope and
   const now = Date.now(), iso = minutes => new Date(now + minutes * 60000).toISOString()
   const first = { id: 'current-own', machineId: '1F-01', machineName: '本人的机器', note: '不要传给助手的备注', startAt: iso(-31), endAt: iso(-1) }
   const archived = { id: 'archived-own', machineId: '1F-01', machineName: '归档洗衣', startAt: iso(-4*1440), endAt: iso(-4*1440+35), takenAt: iso(-4*1440+40), done: true }
-  const { req, store } = await fixture({ getBoard: async () => ({
+  const { app, issueMcp, store } = await fixture({ getBoard: async () => ({
     updatedAt: iso(0), floors: [{ machines: [
       { id: '1F-01', name: '本楼机器', kind: 'washer', state: 'occupied', platformFinishAt: iso(26), finishAt: iso(28), timeOffsetMinutes: 2 },
       { id: 'outside', name: '另一栋机器', dormBuilding: 'liuyuan', kind: 'dryer', state: 'idle' },
@@ -235,7 +302,9 @@ test('MCP own laundry separates current and retained history, honoring scope and
   await store.put('tasks:u_b', [{ ...first, machineName: '他人存储分区' }])
   await store.put('occupancy:b1', { '1F-01': { userId: 'u_a', taskId: first.id } })
   await store.put('access:user:u_a', { permissions: { tasks: { viewBuildings: ['guiyuan'], operateBuildings: ['guiyuan'] } } })
-  const query = scope => req('/api/mcp', { jsonrpc: '2.0', id: scope, method: 'tools/call', params: { name: 'get_my_laundry', arguments: { scope } } })
+  const { data: { token } } = await issueMcp()
+  const rpc = body => mcpRequest(app, token, body)
+  const query = scope => rpc({ jsonrpc: '2.0', id: scope, method: 'tools/call', params: { name: 'get_my_laundry', arguments: { scope } } })
   const currentResponse = await query('current')
   const current = JSON.parse(currentResponse.data.result.content[0].text)
   assert.equal(current.records.length, 1)
@@ -252,19 +321,20 @@ test('MCP own laundry separates current and retained history, honoring scope and
   assert.equal(unmatched.remainingMinutes, null)
   await store.put('access:user:u_a', { permissions: { tasks: { view: false, operate: false } } })
   assert.equal((await query('all')).data.result.isError, true)
-  const attacked = await req('/api/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_my_laundry', arguments: { scope: 'all', userId: 'u_b' } } })
+  const attacked = await rpc({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_my_laundry', arguments: { scope: 'all', userId: 'u_b' } } })
   assert.equal(attacked.data.error.code, -32602)
 })
 
-test('MCP uses JSONRPC error codes, rejects unknown/writing tools and auth failures, and rate limits', async () => {
-  const { req, app, store } = await fixture()
-  assert.equal((await req('/api/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/list' }, 'POST', null)).data.error.code, -32001)
-  const malformed = await app.request('/api/mcp', { method: 'POST', headers: { 'x-user': 'u_a' }, body: '{' })
+test('MCP uses JSONRPC error codes, rejects unknown and writing tools, and rate limits', async () => {
+  const { issueMcp, app, store } = await fixture()
+  const { data: { token } } = await issueMcp()
+  const rpc = body => mcpRequest(app, token, body)
+  const malformed = await app.request('/api/mcp', { method: 'POST', headers: { authorization: `Bearer ${token}` }, body: '{' })
   assert.equal((await malformed.json()).error.code, -32700)
-  assert.equal((await req('/api/mcp', { id: 1, method: 'tools/list' })).data.error.code, -32600)
-  assert.equal((await req('/api/mcp', { jsonrpc: '2.0', id: 1, method: 'unknown' })).data.error.code, -32601)
-  assert.equal((await req('/api/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'register_task', arguments: { kind: 'all' } } })).data.error.code, -32602)
-  assert.equal((await req('/api/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_machine_status', arguments: { kind: 'all', dormBuilding: 'liuyuan' } } })).data.error.code, -32602)
+  assert.equal((await rpc({ id: 1, method: 'tools/list' })).data.error.code, -32600)
+  assert.equal((await rpc({ jsonrpc: '2.0', id: 1, method: 'unknown' })).data.error.code, -32601)
+  assert.equal((await rpc({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'register_task', arguments: { kind: 'all' } } })).data.error.code, -32602)
+  assert.equal((await rpc({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_machine_status', arguments: { kind: 'all', dormBuilding: 'liuyuan' } } })).data.error.code, -32602)
   await store.put('assistant:mcp:u_a', { minute: Math.floor(Date.now() / 60000), count: 20 })
-  assert.equal((await req('/api/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status, 429)
+  assert.equal((await rpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' })).status, 429)
 })

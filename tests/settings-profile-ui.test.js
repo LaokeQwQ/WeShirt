@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
-import { ref, computed, watch } from 'vue'
+import { ref, reactive, computed, watch } from 'vue'
 import { parse, compileScript, compileTemplate } from '@vue/compiler-sfc'
 import { randomNickExcept } from '../packages/core/profile.js'
 
@@ -21,7 +21,7 @@ function harness(overrides = {}) {
   }
   class ImageStub { width = 256; height = 128; set src(_) { queueMicrotask(() => this.onload()) } }
   const bindings = {
-    ref, computed, watch, onMounted: fn => mounted.push(fn), onUnmounted() {},
+    ref, reactive, computed, watch, onMounted: fn => mounted.push(fn), onUnmounted() {},
     useRouter: () => ({}), useRoute: () => ({ query: {} }), useUserStore: () => store, useDormStore: () => ({}),
     api: async () => ({}), NEED_LOGIN: 'NEED_LOGIN', navigator: { doNotTrack: '1' },
     telemetryEnabled: () => false, setTelemetryEnabled() {}, showToast: text => notices.push(text), showConfirmDialog: async () => {},
@@ -106,9 +106,11 @@ test('failed nickname save retains the edited draft and allows retry', async () 
 })
 
 test('settings separates privacy, provides accessible avatar actions and compiles both updated templates', () => {
-  const groups = [...source.matchAll(/<van-cell-group\b([^>]*)>([\s\S]*?)<\/van-cell-group>/g)]
-  assert.ok(groups.find(row => row[1].includes('title="隐私"'))?.[2].includes('title="匿名性能数据"'))
-  assert.equal(groups.find(row => row[1].includes('title="通知"'))?.[2].includes('title="匿名性能数据"'), false)
+  const groups = [...source.matchAll(/<details class="settings-section"[^>]*>\s*<summary>([^<]+)<\/summary>([\s\S]*?)<\/details>/g)]
+  assert.ok(groups.find(row => row[1] === '隐私')?.[2].includes('title="匿名性能数据"'))
+  assert.equal(groups.find(row => row[1] === '通知')?.[2].includes('title="匿名性能数据"'), false)
+  assert.match(source, /<summary>AI 助手<\/summary>[\s\S]*?<AssistantMemorySettings[^>]*\/>[\s\S]*?<McpTokenSettings[^>]*\/>/)
+  assert.match(source, /<van-cell-group inset title="资料与账号"[\s\S]*?<van-cell title="住宿楼"/)
   assert.match(source, /aria-label="更换头像"/)
   assert.match(source, /title="更换头像"[^>]*cancel-text="取消"/)
   assert.doesNotMatch(source, /class="profile-actions"|>换昵称<|>上传头像</)

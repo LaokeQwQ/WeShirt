@@ -5,7 +5,7 @@
       <template #right>
         <div class="nav-actions">
           <button class="switch-2d" @click="goList">2D</button>
-          <button class="room-home" aria-label="回到全景" title="回到全景" @click="resetCamera"><van-icon name="replay" size="18" /></button>
+          <button class="room-home" aria-label="回到全景" title="回到全景" @click="resetCamera"><van-icon name="aim" size="18" /></button>
         </div>
       </template>
     </van-nav-bar>
@@ -218,7 +218,7 @@ let reducedMotion = motionQuery.matches
 const selected = ref(null)
 const facility = ref(null)
 const FACILITY_RULES = {
-  boiler: ['刷卡后接水，接满即关', '暖瓶放进接水区，不要手持对嘴', '开水很烫，接水时站在侧面', '接完把接水盘的水沥干'],
+  boiler: ['先把水杯放稳，再刷卡接水。', '水温很高，接水时小心蒸汽和飞溅。', '接好后记得关水，给下一位留个方便。'],
   washer: ['先在这台机器上登记，再按启动', '洗完及时取衣，超时会标成异常占用', '故障先看现场，再在机器上留言', '地面有水先拖干，再开始下一筒'],
   dryer: ['衣物先脱水，再放进烘干机', '到时及时取出，避免回潮', '滤网有毛絮就清掉', '烘干中途开门，先等滚筒停稳']
 }
@@ -938,9 +938,9 @@ function buildMachine(slot) {
 
   // 机身：烘干机略高、金属感更强、颜色略浅
   const bodyMat = new THREE.MeshStandardMaterial({
-    color: layout.preview ? 0x8f8980 : isDryer ? 0x3b4757 : 0x27313f,
-    roughness: layout.preview ? 0.42 : isDryer ? 0.5 : 0.72,
-    metalness: layout.preview ? 0.57 : isDryer ? 0.38 : 0.18
+    color: isDryer ? 0x3b4757 : 0x27313f,
+    roughness: isDryer ? 0.5 : 0.72,
+    metalness: isDryer ? 0.38 : 0.18
   })
   const doorR = isDryer ? 0.23 : 0.205
   const outline = new THREE.Shape()
@@ -965,7 +965,7 @@ function buildMachine(slot) {
 
   // 顶盖
   const topMat = new THREE.MeshStandardMaterial({
-    color: layout.preview ? 0xa19d90 : isDryer ? 0x475464 : 0x35404f,
+    color: isDryer ? 0x475464 : 0x35404f,
     roughness: 0.4,
     metalness: 0.35
   })
@@ -1631,7 +1631,7 @@ function buildWindows() {
   const startX = single?.x ?? -totalW / 2 + winW / 2
 
   // 后墙（带两处窗洞，由墙段拼成：窗台以下 + 窗顶以上 + 窗间竖条）
-  const wallTexEnd = makeTileTexture(single ? { base: [200, 188, 162], grout: '#b0a58e', vary: 3 } : { tiles: 4, base: [188, 172, 136], grout: '#4a4234', vary: 8 })
+  const wallTexEnd = makeTileTexture({ tiles: 4, base: [188, 172, 136], grout: '#4a4234', vary: 8 })
   wallTexEnd.repeat.set(roomWidth / 1.2, roomHeight / 1.2)
   const wallMatEnd = new THREE.MeshStandardMaterial({
     map: wallTexEnd,
@@ -1843,7 +1843,7 @@ function buildWaterBoiler() {
   reader.position.set(0.2, 1.2, 0)
   g.add(reader)
 
-  // 接水区（正常大小：能竖着放进暖水瓶）：正面内凹深槽 + 粗龙头 + 大接水盘
+  // 接水区（正常大小：能竖着放进暖水瓶）：正面内凹深槽 + 粗龙头
   const recess = new THREE.Mesh(
     new THREE.BoxGeometry(0.02, 0.5, 0.34),
     new THREE.MeshStandardMaterial({ color: 0x0b0f15, roughness: 0.8 })
@@ -1854,19 +1854,6 @@ function buildWaterBoiler() {
   spout.position.set(0.245, 0.88, 0)
   spout.rotation.z = Math.PI / 2.5
   g.add(spout)
-  const tray = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.02, 0.3), steelMat)
-  tray.position.set(0.24, 0.42, 0)
-  g.add(tray)
-  // 接水盘上的格栅缝
-  for (let i = 0; i < 5; i++) {
-    const slit = new THREE.Mesh(
-      new THREE.BoxGeometry(0.19, 0.006, 0.012),
-      new THREE.MeshStandardMaterial({ color: 0x2a323c, roughness: 0.7 })
-    )
-    slit.position.set(0.24, 0.432, -0.11 + i * 0.055)
-    g.add(slit)
-  }
-
   // 绿色运行指示灯
   const led = new THREE.Mesh(
     new THREE.SphereGeometry(0.014, 8, 8),
@@ -2485,7 +2472,7 @@ function initThree() {
   // 灯管下方的点光源，制造顶灯光斑（暖白）
   const lampPositions = layout.preview ? [[0.45, 2.36, -1.3], [0.45, 2.36, 1.36]] : [[-0.85, 2.32, 1.3], [0.85, 2.32, 1.3]]
   for (const pos of lampPositions) {
-    const pl = new THREE.PointLight(0xffe4bd, layout.preview ? 9 : 14, 7, 2)
+    const pl = new THREE.PointLight(0xffe4bd, 14, 7, 2)
     pl.position.set(...pos)
     scene.add(pl)
   }
@@ -3289,11 +3276,17 @@ function stopPoll() {
   pollTimer = null
 }
 
+function refreshVisibleBoard() {
+  if (document.visibilityState === 'visible' && layout && !layout.preview && !loading.value) void retrySync()
+}
+
 onMounted(() => {
   updateRoomViewport()
   window.addEventListener('resize', updateRoomViewport)
   window.visualViewport?.addEventListener('resize', updateRoomViewport)
   window.visualViewport?.addEventListener('scroll', updateRoomViewport)
+  document.addEventListener('visibilitychange', refreshVisibleBoard)
+  window.addEventListener('online', refreshVisibleBoard)
   if (layout) bootstrap()
 })
 
@@ -3308,7 +3301,7 @@ const countdownTimer = setInterval(() => {
     const left = Math.max(0, Math.ceil((end - clockNow.value) / 60000))
     if (left !== m.data.leftMin) {
       m.data.leftMin = left
-          if (selected.value?.no === m.no) selected.value = { no: m.no, kind: m.kind, ...m.data }
+      if (selected.value?.no === m.no) selected.value = { no: m.no, kind: m.kind, ...m.data }
     }
   }
 }, 1000)
@@ -3379,6 +3372,8 @@ onUnmounted(() => {
   window.removeEventListener('resize', updateRoomViewport)
   window.visualViewport?.removeEventListener('resize', updateRoomViewport)
   window.visualViewport?.removeEventListener('scroll', updateRoomViewport)
+  document.removeEventListener('visibilitychange', refreshVisibleBoard)
+  window.removeEventListener('online', refreshVisibleBoard)
   clearInterval(countdownTimer)
   stopPoll()
   releaseThree()
@@ -3561,7 +3556,7 @@ onUnmounted(() => {
   flex: 0 1 auto;
   min-width: 0;
   min-height: 0;
-  max-height: min(74%, 610px);
+  max-height: min(50dvh, 610px);
   margin: 0 8px 8px;
   overflow: hidden;
   background: #101b29;
@@ -3966,7 +3961,7 @@ onUnmounted(() => {
 /* 依据可见视口而不是输入焦点改变布局，避免点页签时 blur 触发跳动吞掉点击。 */
 .room-page.compact-viewport.detail-open > :deep(.van-nav-bar) { display: none; }
 .compact-viewport .stage.has-panel { margin-right: 0; }
-.compact-viewport .machine-panel { position: relative; top: auto; right: auto; max-height: calc(100% - 8px); width: min(100% - 16px, 640px); margin: 0 8px 8px; align-self: center; }
+.compact-viewport .machine-panel { position: relative; top: auto; right: auto; max-height: min(50dvh, calc(100% - 8px)); width: min(100% - 16px, 640px); margin: 0 8px 8px; align-self: center; }
 .compact-viewport .mp-head { padding-block: 6px; }
 .compact-viewport .mp-machine-nav { padding-bottom: 6px; }
 .compact-viewport .mp-actions { padding-block: 8px; }
