@@ -612,8 +612,6 @@ const GEO = {
   drumBaseDryer: new THREE.CylinderGeometry(0.214, 0.214, 0.012, 32),
   drumLip: new THREE.TorusGeometry(0.164, 0.01, 8, 32),
   drumLipDryer: new THREE.TorusGeometry(0.184, 0.01, 8, 32),
-  xBar: new THREE.BoxGeometry(0.018, 0.31, 0.018),
-  strip: new THREE.BoxGeometry(0.34, 0.018, 0.03),
   vent: new THREE.BoxGeometry(0.34, 0.012, 0.03),
   boot: new THREE.CylinderGeometry(0.225, 0.225, 0.07, 36, 1, true),
   bootDryer: new THREE.CylinderGeometry(0.25, 0.25, 0.07, 36, 1, true),
@@ -819,12 +817,6 @@ const DRUM_MATS = {
   // 不锈钢滚筒：亮银，不再用深灰/黑色桶底
   base: new THREE.MeshStandardMaterial({ color: 0xc5ced6, roughness: 0.53, metalness: 0.74 }),
   lip: new THREE.MeshStandardMaterial({ color: 0xe4ebf1, roughness: 0.18, metalness: 0.95 }),
-  x: new THREE.MeshStandardMaterial({
-    color: 0xef4444,
-    emissive: 0xef4444,
-    emissiveIntensity: 1.3,
-    roughness: 0.4
-  }),
   cloth: [0xf4f7fb, 0x2f4f86, 0xb4232c, 0x8d97a3, 0xd7c4a1].map(
     (c) =>
       new THREE.MeshStandardMaterial({
@@ -836,14 +828,14 @@ const DRUM_MATS = {
   )
 }
 
-// 桶内可视化：空桶（绿）/ 衣物翻滚（黄）/ 故障 X（红）/ 占用时桶内有水面
+// 桶内可视化：运行时显示衣物与水面
 // 门腔较浅（机身正面 0.31 → 玻璃背面约 0.36），所有内容物都收在这个范围内
 function buildDrumInterior(group, facing, doorR, isDryer) {
   const drum = new THREE.Group()
   drum.position.set(facing * 0.3, 0.53, 0) // 桶内容物整体放进凸出的门圈里
 
-  // 桶底（门腔的"后壁"，深色金属圆盘；材质逐机克隆，空闲提亮才互不影响）
-  const base = new THREE.Mesh(isDryer ? GEO.drumBaseDryer : GEO.drumBase, DRUM_MATS.base.clone())
+  // 桶底，深色金属圆盘
+  const base = new THREE.Mesh(isDryer ? GEO.drumBaseDryer : GEO.drumBase, DRUM_MATS.base)
   base.rotation.z = Math.PI / 2
   base.position.x = -facing * 0.17
   drum.add(base)
@@ -911,19 +903,8 @@ function buildDrumInterior(group, facing, doorR, isDryer) {
     drum.add(waterGroup)
   }
 
-  // 故障 X（共享几何）
-  const xMark = new THREE.Group()
-  for (const rot of [Math.PI / 4, -Math.PI / 4]) {
-    const bar = new THREE.Mesh(GEO.xBar, DRUM_MATS.x)
-    bar.rotation.x = rot
-    xMark.add(bar)
-  }
-  xMark.position.x = facing * 0.045
-  xMark.visible = false
-  drum.add(xMark)
-
   group.add(drum)
-  return { drumBase: base, clothGroup, water, waterGroup, xMark }
+  return { clothGroup, water, waterGroup }
 }
 
 // 造一台机器：washer 洗衣机 / dryer 烘干机
@@ -1081,17 +1062,6 @@ function buildMachine(slot) {
   // 桶内结构（空桶 / 衣物 / 水面 / 故障 X）
   const drum = buildDrumInterior(group, facing, doorR, isDryer)
 
-  // 顶部状态灯带（任何角度都能看到状态色）
-  const stripMat = new THREE.MeshStandardMaterial({
-    color: STATE_HEX.unknown,
-    emissive: new THREE.Color(STATE_HEX.unknown),
-    emissiveIntensity: 1.4,
-    roughness: 0.4
-  })
-  const strip = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.018, 0.03), stripMat)
-  strip.position.set(facing * 0.06, bodyH + 0.052, 0.26)
-  group.add(strip)
-
   // 机器后方配套：洗衣机 = 投放装置+液体盒+水龙头+水管+插座+空开；烘干机 = 只有空开
   const wallDistance = layout.preview ? slot.wallDistance ?? LIUYUAN_ROOM.width / 2 - Math.abs(slot.x) : undefined
   buildBackUtility(group, facing, bodyH, isDryer, wallDistance)
@@ -1124,16 +1094,13 @@ function buildMachine(slot) {
     group,
     ringMat,
     label,
-    drumBase: drum.drumBase,
     clothGroup: drum.clothGroup,
     water: drum.water,
     waterGroup: drum.waterGroup,
     doorPivot,
     doorOpenAngle: -1.72, // 空闲时门绕铰链敞开的角度（铰链在左，向走道方向开）
     doorTarget: 0, // 当前动画目标角度（默认关门）
-    xMark: drum.xMark,
-    stripMat,
-    strip, queueGroup,
+    queueGroup,
     data: layout.preview ? unboundRoomSlot(slot) : null,
   }
   if (layout.preview) applyDrumVisual(m)
@@ -2466,7 +2433,7 @@ function initThree() {
   }
   for (const slot of layout.slots) buildMachine(slot)
   mergeStaticEnvironment(scene, [...clickTargets, ...windowSashes.map((sash) => sash.group),
-    ...machines.flatMap((m) => [m.doorPivot, m.clothGroup, m.waterGroup, m.xMark, m.drumBase, m.strip, m.queueGroup]),
+    ...machines.flatMap((m) => [m.doorPivot, m.clothGroup, m.waterGroup, m.queueGroup]),
     faucetStream?.stream, faucetStream?.splash, faucetStream?.valve], { shareMaterials: true })
 
   // 灯管下方的点光源，制造顶灯光斑（暖白）
@@ -2702,13 +2669,6 @@ function animate(ts) {
       const phase = typeof m.no === 'number' ? m.no * 0.6 : 0.3
       animateWater(m.water, t + phase)
     }
-    // 故障 X 轻微脉动
-    if (!reducedMotion && m.xMark?.visible) {
-      const k = 0.75 + Math.sin(t * 4) * 0.35
-      m.xMark.children.forEach((bar) => {
-        if (bar.material) bar.material.emissiveIntensity = k
-      })
-    }
   }
   if (controls) controls.dampingFactor = roomDampingFactor(dt, interacting)
   controls?.update()
@@ -2921,25 +2881,15 @@ function resetCamera() {
   lastInteractionAt = performance.now()
 }
 
-// 桶内视觉：绿=空桶、黄=衣物翻滚、红=故障 X
+// 桶内衣物、水面和舱门开合
 function applyDrumVisual(m) {
   const state = m.data?.state || 'unknown'
   if (!m.clothGroup) return
   m.clothGroup.visible = state === 'occupied' || state === 'abnormal'
-  m.xMark.visible = state === 'faulty'
   // 空闲 = 舱门敞开（一眼看出"这台能用"）；其余状态关门
   if (m.doorPivot) m.doorTarget = state === 'idle' ? m.doorOpenAngle : 0
   // 占用时桶内有水面（异常占用也算里面有衣服）
   if (m.waterGroup) m.waterGroup.visible = state === 'occupied' || state === 'abnormal'
-  // 空桶时桶底略亮（"空的、能用"）
-  const baseColor = state === 'idle' ? 0xf0f2f4 : 0xc0c8d0
-  if (m.drumBase?.material?.color) m.drumBase.material.color.setHex(baseColor)
-  // 顶部状态灯带同步颜色
-  const hex = STATE_HEX[state] || STATE_HEX.unknown
-  if (m.stripMat) {
-    m.stripMat.color.setHex(hex)
-    m.stripMat.emissive.setHex(hex)
-  }
 }
 
 // 排队可视化：机器前每排一个人就放一个待洗桶（盆里泡着衣物）
@@ -2995,6 +2945,7 @@ function updateQueueVisuals() {
 // 拉取看板数据（机器状态 + 留言 + 排队），把 1F 的机器按物理编号映射到场景
 let syncPending = null
 let supplementPending = null
+let unsubscribeBoard
 async function syncData(force = false) {
   if (syncPending) return syncPending
   syncPending = performSyncData(force)
@@ -3003,20 +2954,23 @@ async function syncData(force = false) {
   finally { syncPending = null }
 }
 
+function refreshRoomSupplements(force = false) {
+  if (supplementPending && !force) return
+  const owner = userStore.user?.id || ''
+  const job = Promise.all([
+    api('/api/queue?dorm=guiyuan', { auth: 'optional', timeout: 6000 }).catch(() => null),
+    api('/api/occupancy?building=b1', { auth: false, timeout: 6000 }).catch(() => null),
+  ]).then(([queueData, occData]) => {
+    if (supplementPending !== job || disposed || dorm.code !== 'guiyuan' || (userStore.user?.id || '') !== owner) return
+    if (queueData) queueList.value = queueData.queue || []
+    if (occData) occupancyMap.value = occData.occupancy || {}
+    updateQueueVisuals()
+  }).catch(() => {}).finally(() => { if (supplementPending === job) supplementPending = null })
+  supplementPending = job
+}
+
 async function performSyncData(force) {
-  // Slow comments/queue responses must never delay a fresh device snapshot.
-  if (!supplementPending) {
-    const owner = userStore.user?.id || ''
-    supplementPending = Promise.all([
-      api('/api/queue?dorm=guiyuan', { auth: 'optional', timeout: 6000 }).catch(() => null),
-      api('/api/occupancy?building=b1', { auth: false, timeout: 6000 }).catch(() => null),
-    ]).then(([queueData, occData]) => {
-      if (disposed || dorm.code !== 'guiyuan' || (userStore.user?.id || '') !== owner) return
-      if (queueData) queueList.value = queueData.queue || []
-      if (occData) occupancyMap.value = occData.occupancy || {}
-      updateQueueVisuals()
-    }).catch(() => {}).finally(() => { supplementPending = null })
-  }
+  refreshRoomSupplements()
   const data = await loadBoard({ force, dorm: 'guiyuan' })
   if (disposed || dorm.code !== 'guiyuan') return
   applyMachineBoard(data)
@@ -3277,7 +3231,8 @@ function stopPoll() {
 }
 
 function refreshVisibleBoard() {
-  if (document.visibilityState === 'visible' && layout && !layout.preview && !loading.value) void retrySync()
+  if (document.visibilityState !== 'visible' || !layout || layout.preview || loading.value) return
+  void retrySync()
 }
 
 onMounted(() => {
@@ -3287,6 +3242,11 @@ onMounted(() => {
   window.visualViewport?.addEventListener('scroll', updateRoomViewport)
   document.addEventListener('visibilitychange', refreshVisibleBoard)
   window.addEventListener('online', refreshVisibleBoard)
+  if (layout && !layout.preview) unsubscribeBoard = loadBoard.onInvalidate(() => {
+    if (document.visibilityState !== 'visible' || loading.value) return
+    refreshRoomSupplements(true)
+    void retrySync()
+  })
   if (layout) bootstrap()
 })
 
@@ -3347,7 +3307,7 @@ function releaseThree() {
   if (scene) scene.environment = null
   environmentTarget?.dispose()
   environmentTarget = null
-  disposeObjectResources(scene, [...Object.values(GEO), ...(garmentAssets?.geometries || [])], [DRUM_MATS.base, DRUM_MATS.lip, DRUM_MATS.x, ...DRUM_MATS.cloth, garmentAssets?.material])
+  disposeObjectResources(scene, [...Object.values(GEO), ...(garmentAssets?.geometries || [])], [DRUM_MATS.base, DRUM_MATS.lip, ...DRUM_MATS.cloth, garmentAssets?.material])
   garmentAssets = null
   drumMetalTexture = null
   renderer?.renderLists.dispose()
@@ -3374,6 +3334,7 @@ onUnmounted(() => {
   window.visualViewport?.removeEventListener('scroll', updateRoomViewport)
   document.removeEventListener('visibilitychange', refreshVisibleBoard)
   window.removeEventListener('online', refreshVisibleBoard)
+  unsubscribeBoard?.()
   clearInterval(countdownTimer)
   stopPoll()
   releaseThree()

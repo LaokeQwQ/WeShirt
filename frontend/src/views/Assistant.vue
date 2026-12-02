@@ -43,7 +43,6 @@
         </div>
         <form class="composer" @submit.prevent="send">
           <p v-if="refusal || suspended" class="safety-notice" role="alert">{{ refusal || '助手暂时停用，恢复时间：' + messageDate(status.blockedUntil) }}</p>
-          <p v-if="status?.ready && !status.usage.dailyRemaining" class="composer-notice text-dim">今日额度已用完，明天再来；看板仍可正常查询。</p>
           <div class="composer-field">
             <label class="sr-only" for="assistant-input">向洗衣助手提问</label>
             <input v-if="photoAvailable" ref="cameraInput" type="file" hidden accept="image/*" capture="environment" @change="choosePhoto" />
@@ -155,7 +154,7 @@ const welcomeQuestions = ['今天想问点啥？', '今天想聊点什么？', '
 const welcomeQuestion = welcomeQuestions[Math.floor(Math.random() * welcomeQuestions.length)]
 const showWelcome = computed(() => !messages.value.length && !draftTurn.value && !partialTurn.value)
 const suspended = computed(() => Date.parse(status.value?.blockedUntil || '') > Date.now())
-const canChat = computed(() => !!(userStore.ready && userStore.isLoggedIn && status.value?.ready && status.value?.dormBuilding && status.value?.usage.dailyRemaining > 0 && !suspended.value))
+const canChat = computed(() => !!(userStore.ready && userStore.isLoggedIn && status.value?.ready && status.value?.dormBuilding && !suspended.value))
 const voiceBusy = computed(() => recording.value || transcribing.value)
 const photoAvailable = computed(() => status.value?.ready === true && status.value.imageInputReady !== false)
 const canSend = computed(() => canChat.value && !voiceBusy.value && !preparingPhoto.value && !sending.value && !clearing.value && (input.value.trim().length > 0 || Boolean(attachment.value && photoAvailable.value)) && input.value.length <= 1000)
@@ -311,7 +310,6 @@ async function send() {
     contextInfo.value = data.context
     input.value = ''
     removePhoto()
-    publish('status', { ...status.value, usage: data.usage })
     scrollMessages({ follow: true })
   } catch (problem) {
     if (!ownsRequest()) return
@@ -323,7 +321,7 @@ async function send() {
       scrollMessages({ follow: true })
     }
     if (!stopped && !safetyFailure) showError(problem, '提问失败，内容已保留')
-    void loadResource('status', true)
+    if (problem?.code !== 'rate_limit') void loadResource('status', true)
   } finally {
     if (ownsRequest()) { activeRequest = null; draftTurn.value = null; resetStreamText(); sending.value = false }
   }

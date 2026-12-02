@@ -1,15 +1,19 @@
 // 可注入请求实现，浏览器与 node:test 共用相同的缓存/并发规则。
 export function createBoardQuery(request, { readDirect, ttlMs = 5000, cooldownMs = 5000, now = Date.now } = {}) {
   const entries = new Map()
+  const invalidationListeners = new Set()
   function loadBoard({ force = false, dorm = '' } = {}) {
     if (dorm && !/^[a-z][a-z0-9_-]{0,31}$/.test(dorm)) return Promise.reject(new Error('请选择有效的住宿楼'))
-    if (!entries.has(dorm)) entries.set(dorm, { cached: null, cachedAt: 0, inflight: null, retryAt: 0, lastError: null })
+    if (!entries.has(dorm)) entries.set(dorm, { cached: null, cachedAt: 0, inflight: null, retryAt: 0, lastError: null, revision: 0 })
     const entry = entries.get(dorm)
     if (entry.inflight) return entry.inflight
     if (!force && entry.cached && now() - entry.cachedAt < ttlMs) return Promise.resolve(entry.cached)
     if (!force && entry.lastError && now() < entry.retryAt) return Promise.reject(entry.lastError)
-    entry.inflight = Promise.resolve().then(async () => {
-      const direct = dorm && readDirect ? await readDirect(dorm) : null
+    const revision = entry.revision
+    const invalidated = entry.cachedAt === -Infinity
+    const job = Promise.resolve().then(async () => {
+      // A task write changes the availability projection before a device mirror catches up.
+      const direct = dorm && readDirect && !invalidated ? await readDirect(dorm) : null
       const previous = Date.parse(entry.cached?.board?.updatedAt || '')
       const isCurrent = data => data && !(Date.parse(data.board.updatedAt) < previous)
       if (isCurrent(direct) && !direct.freshness?.layoutOnly) return direct
@@ -27,6 +31,7 @@ export function createBoardQuery(request, { readDirect, ttlMs = 5000, cooldownMs
         throw error
       }
     }).then((data) => {
+      if (revision !== entry.revision) return loadBoard({ dorm })
       if (!Array.isArray(data?.board?.floors)) throw new Error('看板数据格式异常，请稍后重试')
       if (dorm && data.board.dormBuilding !== dorm) throw new Error('楼栋数据不匹配，请刷新重试')
       const previous = Date.parse(entry.cached?.board?.updatedAt || '')
@@ -39,13 +44,28 @@ export function createBoardQuery(request, { readDirect, ttlMs = 5000, cooldownMs
       entry.retryAt = 0
       return entry.cached
     }).catch((error) => {
+      if (revision !== entry.revision) return loadBoard({ dorm })
       entry.lastError = error
       entry.retryAt = now() + cooldownMs
       throw error
-    }).finally(() => { entry.inflight = null })
-    return entry.inflight
+    }).finally(() => { if (entry.inflight === job) entry.inflight = null })
+    entry.inflight = job
+    return job
   }
   loadBoard.peek = (dorm) => entries.get(dorm)?.cached || null
+  loadBoard.invalidate = () => {
+    for (const entry of entries.values()) {
+      entry.revision++
+      entry.cachedAt = -Infinity
+      entry.inflight = null
+      entry.lastError = null
+    }
+    for (const listener of invalidationListeners) listener()
+  }
+  loadBoard.onInvalidate = (listener) => {
+    invalidationListeners.add(listener)
+    return () => invalidationListeners.delete(listener)
+  }
   return loadBoard
 }
 

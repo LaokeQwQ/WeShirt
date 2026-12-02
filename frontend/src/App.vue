@@ -60,6 +60,7 @@ import { assistantData } from './assistantData'
 import { communityAccessKey, communityViewCache } from './communityViewCache'
 import { removeDeletedTasks } from './removedTasks'
 import { taskQuery, taskSessionKey } from './taskQuery'
+import { loadBoard } from './boardQuery'
 import { roomLayout } from './room/layouts'
 
 const route = useRoute()
@@ -153,6 +154,7 @@ async function checkTakeConfirm() {
       const result = await api(`/api/tasks/${encodeURIComponent(pending.id)}/take`, { method: 'POST', timeout: 10000 })
       if (result?.task?.id !== pending.id || result.task.done !== true) throw new Error('取衣结果待核对，请在「我的洗衣」查看')
       taskQuery.markTaken(session, result.task)
+      loadBoard.invalidate()
       if (session !== taskSessionKey(userStore)) return
       showToast('已确认取衣')
     } catch (error) {

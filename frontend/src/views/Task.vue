@@ -345,12 +345,14 @@ async function take(t) {
     const receipt = result.value?.task
     if (receipt?.id !== t.id || receipt.done !== true) throw new Error('取衣结果待核对，正在刷新记录')
     taskQuery.markTaken(session, receipt)
+    loadBoard.invalidate()
     if (disposed || session !== taskSessionKey(userStore)) return
     const takenAt = receipt.takenAt || new Date().toISOString()
     const source = tasks.value.find(item => item.id === t.id)
     if (source) tasks.value = tasks.value.map(item => item.id === t.id ? { ...item, done: true, takenAt, takeState: 'taken' } : item)
     showToast('已标记完成')
     void loadTasks({ quiet: true })
+    void loadMachines(true)
   } catch (e) {
     showToast(e?.message || '操作失败')
     if (!disposed && (e?.status >= 500 || !e?.status)) void loadTasks({ quiet: true })
