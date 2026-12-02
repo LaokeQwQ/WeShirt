@@ -200,11 +200,24 @@ export function createRelayServer(config, { readState = createStateReader(config
     if (req.method === 'GET' && req.url === '/health') res.end(JSON.stringify({ ok: true, protocol: PROTOCOL }))
     else { res.statusCode = 404; res.end('{"error":"not_found"}') }
   })
+  const relay = attachRelayServer(server, config, { readState })
+  server.headersTimeout = 5000
+  server.requestTimeout = 5000
+  return {
+    server,
+    async shutdown() {
+      await Promise.all([relay.close(), new Promise(resolve => server.close(resolve))])
+    },
+  }
+}
+
+export function attachRelayServer(server, config, { readState, paths = ['/', '/channel'], host } = {}) {
   const sessions = new Set()
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME, perMessageDeflate: false, handleProtocols: protocols => protocols.has(PROTOCOL) ? PROTOCOL : false })
-  server.on('upgrade', (req, socket, head) => {
+  const upgrade = (req, socket, head) => {
     const protocols = String(req.headers['sec-websocket-protocol'] || '').split(',').map(v => v.trim())
-    if (!['/', '/channel'].includes(req.url) || !config.origins.has(req.headers.origin) || !protocols.includes(PROTOCOL) || sessions.size >= 8) {
+    if (!paths.includes(req.url) || host && req.headers.host?.toLowerCase() !== host ||
+      !config.origins.has(req.headers.origin) || !protocols.includes(PROTOCOL) || sessions.size >= 8) {
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
       return
     }
@@ -213,15 +226,20 @@ export function createRelayServer(config, { readState = createStateReader(config
       sessions.add(session)
       ws.on('close', () => sessions.delete(session))
     })
-  })
-  server.headersTimeout = 5000
-  server.requestTimeout = 5000
-  const shutdown = () => {
-    for (const session of sessions) session.close()
-    wss.close()
-    return new Promise(resolve => server.close(resolve))
   }
-  return { server, shutdown }
+  server.on('upgrade', upgrade)
+  let closing
+  return { close() {
+    if (closing) return closing
+    server.removeListener('upgrade', upgrade)
+    for (const session of sessions) session.close()
+    const deadline = setTimeout(() => {
+      for (const socket of wss.clients) socket.terminate()
+    }, 1500)
+    deadline.unref()
+    closing = new Promise(resolve => wss.close(resolve)).finally(() => clearTimeout(deadline))
+    return closing
+  } }
 }
 
 export function startRelay() {

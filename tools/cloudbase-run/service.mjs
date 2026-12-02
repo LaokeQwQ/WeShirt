@@ -127,6 +127,7 @@ function createBackgroundWork(onError) {
 
 export function createCloudBaseRun({
   env = {}, rdb, staticRoot, storageFetch, nextSmokeChunk = signal => delay(200, undefined, { signal }),
+  storage, refreshOnRequest = true,
   onError = category => console.warn('[weshirt-run]', category),
 } = {}) {
   const origin = publicOrigin(env.WESHIRT_PUBLIC_ORIGIN)
@@ -135,7 +136,8 @@ export function createCloudBaseRun({
   if (staging && !/^[A-Za-z0-9_-]{32,128}$/.test(env.WESHIRT_STAGING_SECRET || '')) throw new Error('WESHIRT_STAGING_SECRET is invalid')
   if (!staging && (typeof env.AUTH_SECRET !== 'string' || env.AUTH_SECRET.trim().length < 16)) throw new Error('AUTH_SECRET is missing or too short')
   if (!staticRoot || !existsSync(join(staticRoot, 'index.html'))) throw new Error('Frontend output is required')
-  const { store, atomicStore } = cloudBaseStorage({ env, rdb, staging, fetch: storageFetch })
+  if (staging && storage) throw new Error('Staging requires CloudBase read-only storage')
+  const { store, atomicStore } = storage ?? cloudBaseStorage({ env, rdb, staging, fetch: storageFetch })
   const stagingSecret = staging ? Buffer.from('Bearer ' + env.WESHIRT_STAGING_SECRET) : null
   const { waitUntil, drain } = createBackgroundWork(onError)
   const app = createApp({
@@ -144,9 +146,10 @@ export function createCloudBaseRun({
     env: {
       ...(staging ? { BUILDING_ID: env.BUILDING_ID, HAIER_MODE: env.HAIER_MODE } : env),
       ASSISTANT_RESOLVE_HOST: hostname => lookup(hostname, { all: true }),
-      __STORE_INFO__: { kind: 'cloudbase-postgres', name: null },
+      __STORE_INFO__: { kind: storage?.kind || 'cloudbase-postgres', name: null },
     },
     readOnly: staging,
+    refreshOnRequest,
   })
   const assets = staticApp(staticRoot)
   const execution = { waitUntil }
@@ -207,6 +210,7 @@ export function serveCloudBaseRun(options, { port = 9000, hostname = '0.0.0.0' }
   const server = serve({ fetch, port, hostname, overrideGlobalObjects: false })
   return {
     server,
+    fetch,
     drain,
     async close() {
       await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()))

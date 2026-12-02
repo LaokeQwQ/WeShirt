@@ -1091,7 +1091,7 @@ async function runSyncOnce(env, store, opts = {}) {
 // ─────────────────────────────────────────────────────────────
 // createApp 工厂
 // ─────────────────────────────────────────────────────────────
-export function createApp({ store, env, mobile = {}, moderation: moderationOptions = {}, readOnly = false }) {
+export function createApp({ store, env, mobile = {}, moderation: moderationOptions = {}, readOnly = false, refreshOnRequest = true }) {
   if (!store) throw new Error('createApp 需要 store')
   env = env || {}
 
@@ -1289,7 +1289,7 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
   }
 
   async function refreshIfStale(c, entry, meta = null, readRuntime = null) {
-    if (readOnly) return false
+    if (readOnly || !refreshOnRequest) return false
     const hasBoard = Boolean(entry && entry.board)
     meta = (meta ?? await store.get('meta:sync', null).catch(() => null)) || {}
     const now = Date.now()

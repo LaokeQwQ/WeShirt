@@ -1,0 +1,77 @@
+name: weshirt
+
+services:
+  db:
+    build:
+      context: ../..
+      dockerfile: tools/vps/postgres/Dockerfile
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: weshirt
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${WESHIRT_POSTGRES_ADMIN_PASSWORD:?Set the PostgreSQL admin password}
+      WESHIRT_DATABASE_PASSWORD: ${WESHIRT_DATABASE_PASSWORD:?Set the PostgreSQL application password}
+    command: [postgres, -c, max_connections=40, -c, shared_buffers=256MB]
+    volumes:
+      - database:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -d, weshirt, -U, postgres]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    networks: [database]
+    logging:
+      options: { max-size: 10m, max-file: '3' }
+
+  app:
+    build:
+      context: ../..
+      dockerfile: tools/vps/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - path: .env.runtime
+        format: raw
+    environment:
+      DATABASE_URL: postgresql://weshirt_app:${WESHIRT_DATABASE_PASSWORD:?Set the PostgreSQL application password}@db:5432/weshirt
+      WESHIRT_PUBLIC_ORIGIN: https://${WESHIRT_DOMAIN:?Set the public domain}
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:9000/healthz').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    stop_grace_period: 30s
+    volumes:
+      - ${WESHIRT_OTA_DIRECTORY:-./data/ota}:/app/dist/updates/android:ro
+    networks: [database, public]
+    logging:
+      options: { max-size: 10m, max-file: '3' }
+
+  proxy:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    environment:
+      WESHIRT_DOMAIN: ${WESHIRT_DOMAIN:?Set the public domain}
+    depends_on:
+      app:
+        condition: service_healthy
+    ports: ['80:80', '443:443']
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks: [public]
+    logging:
+      options: { max-size: 10m, max-file: '3' }
+
+networks:
+  database:
+    internal: true
+  public:
+
+volumes:
+  database:
+  caddy-data:
+  caddy-config:
