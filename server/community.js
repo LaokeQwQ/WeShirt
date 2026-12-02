@@ -13,6 +13,7 @@ import { registerCommunityReportRoutes } from './community-reports.js'
 import { communitySnapshot } from './community-snapshot.js'
 import { communityMessageDigest, readCommunityReadState, acknowledgeCommunityMessages } from '../packages/core/community-reads.js'
 import { reviewAvatar } from './content-moderation.js'
+import { createCommunityMentions, isLegacyMention, isMentionReference } from './community-mention.js'
 
 const MINUTE = 60000
 const MUTES_KEY = 'moderation:mutes'
@@ -26,6 +27,19 @@ const fail = (code, message, status = 400) => { const error = new Error(message)
 export function registerCommunityRoutes(app, { store, env = {}, authenticate, checkSuperAdmin, notify, moderation, now = () => Date.now() }) {
   const bid = env.BUILDING_ID || 'b1'
   const mediaService = createCommunityMedia({ store, now })
+  const mentionTargets = createCommunityMentions(env.AUTH_SECRET)
+  const digests = new Map()
+  const messageDigest = (channel, id) => {
+    const key = channel + '|' + id
+    if (digests.has(key)) return digests.get(key)
+    const value = communityMessageDigest(channel, id).catch(error => {
+      if (digests.get(key) === value) digests.delete(key)
+      throw error
+    })
+    if (digests.size >= 2048) digests.delete(digests.keys().next().value)
+    digests.set(key, value)
+    return value
+  }
   const revisionKey = (channel) => 'community:revision:' + channel
   const bump = (channel) => store.put(revisionKey(channel), crypto.randomUUID())
   const respond = (value) => json(value, 200, { 'Cache-Control': 'no-store' })
@@ -121,30 +135,23 @@ export function registerCommunityRoutes(app, { store, env = {}, authenticate, ch
     await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, async () => { for (;;) { const index = next++; if (index >= items.length) return; result[index] = await visit(items[index]) } }))
     return result
   }
-  async function mentionReference(uid, channel, source = store) {
-    const key = `community:mention-ref:${channel}:${uid}`
-    return withOperationLock(store, key, async () => {
-      let ref = await source.get(key, null)
-      if (!ref) { ref = 'mention_' + crypto.randomUUID(); await store.put('community:mention-target:' + ref, { uid, channel }); await store.put(key, ref) }
-      return ref
-    })
-  }
-  function cachedMentionReference(c,uid,channel) {
-    if(!c)return mentionReference(uid,channel)
-    const snapshot=communitySnapshot(c,store),cache=snapshot.references,key=channel+'|'+uid
-    if(!cache.has(key))cache.set(key,mentionReference(uid,channel,snapshot.store))
-    return cache.get(key)
-  }
   async function recipients(input, requester, channel) {
     if (input.mentionAll != null && typeof input.mentionAll !== 'boolean') fail('bad_param', '@全体状态无效')
-    if (input.mentions != null && (!Array.isArray(input.mentions) || input.mentions.length > 5 || input.mentions.some((ref) => typeof ref !== 'string' || !/^mention_[a-f0-9-]{36}$/.test(ref)))) fail('bad_param', '每条最多@五位频道成员，请从成员列表选择')
+    if (input.mentions != null && (!Array.isArray(input.mentions) || input.mentions.length > 5 || input.mentions.some(ref => !isMentionReference(ref)))) fail('bad_param', '每条最多@五位频道成员，请从成员列表选择')
     const targets = new Set()
     for (const ref of new Set(input.mentions || [])) {
-      const target = await store.get('community:mention-target:' + ref, null)
-      if (!target || target.channel !== channel) fail('forbidden', '不能跨频道@成员', 403)
-      const user = await store.get('user:' + target.uid, null)
+      let uid
+      if (isLegacyMention(ref)) {
+        // Drafts saved by older clients can still contain a stored reference.
+        const target = await store.get('community:mention-target:' + ref, null)
+        uid = target?.channel === channel ? target.uid : null
+      } else {
+        uid = await mentionTargets.resolve(ref, channel)
+      }
+      if (!uid) fail('forbidden', '不能跨频道@成员', 403)
+      const user = await store.get('user:' + uid, null)
       if (!user || user.disabled || user.blocked || !allowed(await requesterForUser(user), channel)) fail('forbidden', '这位成员已无法访问该频道', 403)
-      if (target.uid !== requester.user.id) targets.add(target.uid)
+      if (uid !== requester.user.id) targets.add(uid)
     }
     if (input.mentionAll) {
       if (!channelManager(requester, channel)) fail('forbidden', '仅管理员或获授权的宿管志愿者可@全体', 403)
@@ -193,7 +200,7 @@ export function registerCommunityRoutes(app, { store, env = {}, authenticate, ch
         const [user, identity] = await Promise.all([source.get('user:' + uid, null), getUserIdentity(source, uid)])
         return [uid, { user, identity }]
       })),
-      Promise.all(messages.map(message => requester.user?.id && message.userId ? cachedMentionReference(c, message.userId, messageChannel(message, ctx)) : null)),
+      Promise.all(messages.map(message => requester.user?.id && message.userId ? mentionTargets.reference(message.userId, messageChannel(message, ctx)) : null)),
     ])
     const authors = new Map(authorRows)
     function authorFields(message) {
@@ -246,7 +253,7 @@ export function registerCommunityRoutes(app, { store, env = {}, authenticate, ch
     const [profiles, avatars, digests, [seen, details]] = await Promise.all([
       Promise.all(authorIds.map(async uid => [uid, await source.get('user:' + uid, null)])).then(rows => new Map(rows)),
       Promise.all(visible.map(({ code }) => source.get('community:avatar:' + code, null))),
-      limitedMap(incoming, message => communityMessageDigest(messageChannel(message, ctx), message.id), 32),
+      limitedMap(incoming, message => messageDigest(messageChannel(message, ctx), message.id), 32),
       personal,
     ])
     for (const [index, message] of incoming.entries()) {
@@ -282,10 +289,10 @@ export function registerCommunityRoutes(app, { store, env = {}, authenticate, ch
       const scope = input.machineId ?? machineScope(first)
       if(ids.some(id=>!byId.has(id)||machineScope(byId.get(id))!==scope))fail('not_found','消息已删除、已移出当前留言板或不可见，请刷新后重试',404)
       latest={requester,ctx,messages}
-      return {acknowledged:await limitedMap([...new Set(ids)],id=>communityMessageDigest(input.channel,id),32),retained:new Set(await limitedMap(messages.filter(row=>!row.deleted),row=>communityMessageDigest(messageChannel(row,ctx),row.id),32))}
+      return {acknowledged:await limitedMap([...new Set(ids)],id=>messageDigest(input.channel,id),32),retained:new Set(await limitedMap(messages.filter(row=>!row.deleted),row=>messageDigest(messageChannel(row,ctx),row.id),32))}
     }})
     const unread=latest.messages.filter(message=>!message.deleted&&message.userId!==uid&&machineScope(message)===''&&messageChannel(message,latest.ctx)===input.channel)
-    const unreadCount=(await limitedMap(unread,message=>communityMessageDigest(input.channel,message.id),32)).filter(id=>!seen.has(id)).length
+    const unreadCount=(await limitedMap(unread,message=>messageDigest(input.channel,message.id),32)).filter(id=>!seen.has(id)).length
     const acknowledged=new Set(ids)
     await markCommunityNoticesRead(store,uid,entry=>entry.channel===input.channel&&acknowledged.has(entry.messageId),now())
     return {ok:true,channel:input.channel,unreadCount}
@@ -328,7 +335,7 @@ export function registerCommunityRoutes(app, { store, env = {}, authenticate, ch
       if(!user||user.disabled||user.blocked)return null
       const member=await requesterForUser(user,snapshot)
       if(!allowed(member,channel))return null
-      return {ref:await cachedMentionReference(c,uid,channel),nick:maskNick(user.nick),avatarUrl:normalizeAvatarUrl(user.avatarUrl),identity:{role:member.identity.role,label:member.identity.label}}
+      return {ref:await mentionTargets.reference(uid,channel),nick:maskNick(user.nick),avatarUrl:normalizeAvatarUrl(user.avatarUrl),identity:{role:member.identity.role,label:member.identity.label}}
     })).filter(Boolean)
     return { participants, canMentionAll: channelManager(requester, channel) }
   }))

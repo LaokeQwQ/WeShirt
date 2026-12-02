@@ -7,7 +7,7 @@ const snapshots = new WeakMap()
 export function communitySnapshot(c, store) {
   let snapshot = snapshots.get(c)
   if (!snapshot) {
-    const reads = new Map(), references = new Map()
+    const reads = new Map()
     let pending = []
     const flush = async () => {
       const jobs = pending
@@ -27,7 +27,7 @@ export function communitySnapshot(c, store) {
       },
       getMany(entries) { return Promise.all(entries.map(([key, fallback]) => cachedStore.get(key, fallback))) },
     }
-    snapshot = { store: cachedStore, references }
+    snapshot = { store: cachedStore }
     snapshots.set(c, snapshot)
   }
   return snapshot

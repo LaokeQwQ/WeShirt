@@ -71,6 +71,19 @@ test('GET prefetch never marks messages read; exact visible acknowledgements lea
  assert.equal((await f.directory('b')).find(row=>row.code==='liuyuan').unreadCount,0)
 })
 
+test('channel directory reads legacy acknowledgements without creating or renewing atomic documents',async t=>{
+ const atomic=createProcessMachineAtomicStore(),compare=atomic.compareAndSet
+ let writes=0
+ atomic.compareAndSet=(...args)=>{writes++;return compare(...args)}
+ const f=await fixture(t,{atomicStore:atomic,integrated:false})
+ await f.store.put('messages:b1',[entry('m1'),entry('m2')])
+ await f.store.put('community:read:b1:a',{seen:[await communityMessageDigest('guiyuan','m1')]})
+ assert.equal((await f.directory()).find(row=>row.code==='guiyuan').unreadCount,1)
+ assert.equal(writes,0)
+ assert.equal((await f.acknowledge(['m2'])).data.unreadCount,0)
+ assert.ok(writes>0)
+})
+
 test('deletion, changed residence, disabled buildings and sparse view scopes cannot leak counts or grant acknowledgement authority',async t=>{
  const f=await fixture(t)
  await f.store.put('messages:b1',[entry('m1'),entry('m2'),entry('hidden','liuyuan','hidden')])
@@ -151,9 +164,13 @@ test('directory and message loading use one collection/catalog/identity snapshot
  for(const key of ['machines:b1','mapping:b1','meta:dingtalk','user:hidden'])assert.equal(f.counts.has(key),false,key)
  assert.deepEqual(f.lists,[],'directory never scans the user namespace')
  f.counts.clear()
+ const writes=[],put=f.store.put
+ f.store.put=(key,value)=>{writes.push(key);return put(key,value)}
  const response=await f.call('/api/messages?channel=guiyuan&limit=50');assert.equal(response.status,200);assert.equal(response.data.messages.length,50)
- for(const key of ['meta:site','meta:siteAdmins','messages:b1','moderation:mutes','user:a','user:author','community:mention-ref:guiyuan:author'])assert.equal(f.counts.get(key),1,key)
+ for(const key of ['meta:site','meta:siteAdmins','messages:b1','moderation:mutes','user:a','user:author'])assert.equal(f.counts.get(key),1,key)
  for(const key of ['machines:b1','mapping:b1','meta:dingtalk'])assert.equal(f.counts.has(key),false,key)
+ assert.ok([...f.counts.keys()].every(key=>!key.startsWith('community:mention-')))
+ assert.deepEqual(writes,[],'listing existing posts does not create stored mention references')
  assert.equal(new Set(response.data.messages.map(row=>row.mentionRef)).size,1)
  assert.deepEqual(f.lists,[])
  const second=await f.call('/api/messages?channel=guiyuan&limit=1')
