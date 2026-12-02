@@ -1,12 +1,32 @@
 // 同步心跳：提醒不能依赖「有人打开页面」
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createApp } from '../server/app.js'
+import { createApp, runSync } from '../server/app.js'
 import { createMemoryStore } from '../packages/core/store.js'
 import { issueToken, deriveSyncKey } from '../packages/core/auth.js'
 
 const SECRET = 's'.repeat(32)
 const ADMIN = 'test-admin-token'
+
+test('idle sync skips additional reads for finished tasks and never rewrites unchanged push subscriptions', async () => {
+  const memory = createMemoryStore()
+  const completed = { id: 'finished', machineId: 'm1', done: true, createdAt: new Date().toISOString() }
+  await memory.put('operations:config', { broadcast: { enabled: false } })
+  await memory.put('tasks:finished-user', [completed])
+  await memory.put('subs', [])
+  const reads = [], writes = []
+  const { get, put } = memory
+  memory.get = async (key, fallback) => { reads.push(key); return get(key, fallback) }
+  memory.put = async (key, value) => { writes.push(key); return put(key, value) }
+  const result = await runSync({ BUILDING_ID: 'b1', AUTH_SECRET: SECRET }, memory, {
+    raws: [{ id: 'm1', state: 1 }],
+  })
+  assert.equal(result.error, null, JSON.stringify(result))
+  assert.equal(result.notified, 0)
+  assert.ok(!reads.includes('tasks:finished-user'))
+  assert.ok(!reads.includes('user:finished-user'))
+  assert.ok(!writes.includes('subs'))
+})
 
 async function makeApp(env = {}, seed) {
   const store = createMemoryStore()

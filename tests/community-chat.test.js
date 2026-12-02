@@ -46,7 +46,7 @@ async function fixture(t) {
   const store = createMemoryStore(); let clock = Date.now()
   for (const [id, dormBuilding] of [['a', 'guiyuan'], ['b', 'liuyuan'], ['c', 'guiyuan'], ['admin', 'guiyuan'], ['volunteer', 'guiyuan'], ['operator', 'guiyuan']]) await store.put('user:' + id, { id, nick: id + '同学', dormBuilding, notifyOn: true })
   await store.put('meta:siteAdmins', [{ userId: 'admin', role: 'admin' }, { userId: 'volunteer', role: 'volunteer', buildings: ['guiyuan'] }, { userId: 'operator', role: 'operator' }])
-  const env = { BUILDING_ID: 'b1', COMMUNITY_WS_GATEWAY_URL: 'wss://relay.example.test/ws', COMMUNITY_WS_GATEWAY_SECRET: 'community-ws-test-secret-at-least-32-characters' }
+  const env = { BUILDING_ID: 'b1', AUTH_SECRET: 'community-fixture-auth-secret', COMMUNITY_WS_GATEWAY_URL: 'wss://relay.example.test/ws', COMMUNITY_WS_GATEWAY_SECRET: 'community-ws-test-secret-at-least-32-characters' }
   const app = new Hono()
   registerCommunityRoutes(app, { store, env, authenticate: (c) => c.req.header('x-user'), now: () => clock })
   async function call(path, { user = 'a', method = 'GET', body, raw, mime = 'application/json', headers = {} } = {}) {
@@ -168,6 +168,39 @@ test('@ references are channel bound, deduplicated, omit self and create durable
   advance()
   assert.equal((await post({ channel: 'public', text: '跨频道@', mentions: [other] })).status, 403)
   assert.equal((await post({ channel: 'guiyuan', text: '伪造@全体', mentions: ['all'] })).status, 400)
+})
+
+test('another worker can send an opaque @ reference while current membership and legacy drafts remain supported', async (t) => {
+  const { post, call, store, env, now, advance } = await fixture(t)
+  const sent = await post({ channel: 'guiyuan', text: '参与讨论' }, 'c')
+  assert.equal(sent.status, 200)
+  const response = await call('/api/messages?channel=guiyuan')
+  const ref = response.data.messages[0].mentionRef
+  assert.match(ref, /^mention2_[A-Za-z0-9_-]+$/)
+  const people = await call('/api/messages/participants?channel=guiyuan')
+  assert.equal(people.data.participants[0].ref, ref)
+
+  const nextWorker = new Hono()
+  registerCommunityRoutes(nextWorker, { store, env, authenticate: () => 'a', now })
+  const send = (mentions) => nextWorker.request('https://test.example/api/messages', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ channel: 'guiyuan', text: '回复同学', mentions }),
+  })
+  const tampered = ref.slice(0, 20) + (ref[20] === 'A' ? 'B' : 'A') + ref.slice(21)
+  assert.equal((await send([tampered])).status, 403)
+  assert.equal((await send([ref])).status, 200)
+  assert.equal((await readCommunityNotices(store, 'c')).length, 1)
+
+  const legacy = 'mention_11111111-1111-1111-1111-111111111111'
+  await store.put('community:mention-target:' + legacy, { uid: 'c', channel: 'guiyuan' })
+  advance()
+  assert.equal((await send([legacy])).status, 200)
+  assert.equal((await readCommunityNotices(store, 'c')).length, 2)
+
+  await store.put('user:c', { ...(await store.get('user:c')), dormBuilding: 'liuyuan' })
+  advance()
+  assert.equal((await send([ref])).status, 403)
+  assert.equal((await readCommunityNotices(store, 'c')).length, 2)
 })
 
 test('ordinary users cannot announce/pin/@all; an authorized own-building volunteer can, with bounded @all and scope', async (t) => {

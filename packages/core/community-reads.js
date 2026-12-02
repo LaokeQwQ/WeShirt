@@ -12,7 +12,7 @@ function seen(value) {
 export const communityMessageDigest = (channel, id) => mobileDigest(channel + '|' + id)
 
 export async function readCommunityReadState(store, buildingId, userId) {
-  try { return new Set(seen(await readMachineDocument(options(store, buildingId, userId)))) }
+  try { return new Set(seen(await readMachineDocument({ ...options(store, buildingId, userId), readOnly: true }))) }
   catch { unavailable() }
 }
 

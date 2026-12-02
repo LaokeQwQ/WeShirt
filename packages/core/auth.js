@@ -23,13 +23,13 @@ async function hmacHex(secret, msg) {
 // 可能几十秒内读不到。登录链路里连着两次这种读，表现就是「有时候登录失败」。
 // 把 state 和 claim 做成签名票据，服务端算一下就能验，不依赖存储一致性。
 
-function b64url(bytes) {
+export function b64url(bytes) {
   let s = ''
   for (const b of bytes) s += String.fromCharCode(b)
   return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
 
-function unb64url(str) {
+export function unb64url(str) {
   const s = String(str).replace(/-/g, '+').replace(/_/g, '/')
   const pad = s.length % 4 ? '='.repeat(4 - (s.length % 4)) : ''
   const bin = atob(s + pad)
