@@ -41,6 +41,37 @@ test('并发看板查询和强制刷新共用在途请求，短期路由切换�
   assert.deepEqual(data.board.slotMapping, { D1: 'alias' })
 })
 
+test('pickup invalidation bypasses the mirror and reuses the new result for a pending old read', async () => {
+  let finishOld, oldStarted, newReads = 0
+  const started = new Promise(resolve => { oldStarted = resolve })
+  const result = (suspectedUncollected) => {
+    const data = response()
+    data.board.dormBuilding = 'guiyuan'
+    data.board.updatedAt = '2026-01-01T00:00:00Z'
+    data.board.floors[0].machines[0].suspectedUncollected = suspectedUncollected
+    return data
+  }
+  const load = createBoardQuery(async () => { newReads++; return result(false) }, {
+    readDirect: async () => {
+      oldStarted()
+      await new Promise(resolve => { finishOld = resolve })
+      return result(true)
+    },
+  })
+  const stale = load({ dorm: 'guiyuan' })
+  await started
+  let refreshed
+  const unsubscribe = load.onInvalidate(() => { refreshed = load({ dorm: 'guiyuan' }) })
+  load.invalidate()
+  const fresh = await refreshed
+  finishOld()
+  assert.equal(await stale, fresh)
+  assert.equal(load.peek('guiyuan'), fresh)
+  assert.equal(fresh.board.floors[0].machines[0].suspectedUncollected, false)
+  assert.equal(newReads, 1)
+  unsubscribe()
+})
+
 test('查询失败短暂退避，用户手动重试可以恢复', async () => {
   let calls = 0
   const load = createBoardQuery(async () => { calls++; if (calls === 1) throw new Error('offline'); return response() })

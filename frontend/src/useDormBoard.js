@@ -10,6 +10,7 @@ export function useDormBoard(dorm) {
   const pending = new Map()
   let disposed = false
   let timer, clock
+  let unsubscribe
   let failures = 0
   async function load(force = false) {
     const code = dorm.code
@@ -55,7 +56,7 @@ export function useDormBoard(dorm) {
     refreshing.value = Boolean(code && pending.has(code))
     if (code) load()
   }, { immediate: true, flush: 'sync' })
-  onMounted(() => { startClock(); document.addEventListener('visibilitychange', onVisibility); window.addEventListener('online', onResume); window.addEventListener('pageshow', onPageShow) })
-  onUnmounted(() => { disposed = true; stop(); document.removeEventListener('visibilitychange', onVisibility); window.removeEventListener('online', onResume); window.removeEventListener('pageshow', onPageShow) })
+  onMounted(() => { startClock(); unsubscribe = loadBoard.onInvalidate(onResume); document.addEventListener('visibilitychange', onVisibility); window.addEventListener('online', onResume); window.addEventListener('pageshow', onPageShow) })
+  onUnmounted(() => { disposed = true; stop(); unsubscribe?.(); document.removeEventListener('visibilitychange', onVisibility); window.removeEventListener('online', onResume); window.removeEventListener('pageshow', onPageShow) })
   return { sourceBoard, error, refreshing, now, load }
 }

@@ -1,9 +1,10 @@
 // 运营规则仅依赖标准 Web API。不同页面读取健康投影时不会增加确认次数。
-import { applyRegisteredAvailability } from './availability.js'
+import { applyRegisteredAvailability, isSuspectedUncollected } from './availability.js'
 import { currentDormCatalog, enabledMachineBoard, filterDormFloors } from './buildings.js'
 import { upstreamQueryFailure } from './upstream-query.js'
 import { mobileDigest } from './mobile-auth.js'
 import { claimNotificationDelivery } from './notification-delivery.js'
+import { taskMatchesOccupancy } from './laundry-cycle.js'
 const MINUTE = 60000
 // 容忍短暂抓取失败和调度抖动；超过窗口统一显示过期。
 const FRESH_MS = 7 * MINUTE
@@ -189,8 +190,9 @@ export async function runOperations({ store, board, env = {}, now = Date.now(), 
     const tasksByUser = new Map(await Promise.all(users.map(async (id) => [id, await store.get(`tasks:${id}`, [])])))
     projected = projectBoard(projected, (machine) => {
       const o = occupancy[machine.id]
-      const task = o && (tasksByUser.get(o.userId) || []).find((t) => String(t.machineId) === String(machine.id) && (!o.taskId || t.id === o.taskId) && !t.done && !t.takenAt)
-      const suspectedUncollected = Boolean(task && Date.parse(task.endAt) <= now - 5 * MINUTE && !['occupied', 'abnormal', 'faulty'].includes(machine.state) && !machine.health?.stale)
+      const tasks = o && tasksByUser.get(o.userId)
+      const task = Array.isArray(tasks) ? tasks.find(t => taskMatchesOccupancy(t, o, o.userId, machine.id)) : undefined
+      const suspectedUncollected = isSuspectedUncollected(machine, task, board.updatedAt, now)
       return { ...machine, suspectedUncollected }
     })
     projected = applyRegisteredAvailability(projected, { occupancy, tasksByUser, now })

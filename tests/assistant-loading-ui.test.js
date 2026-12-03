@@ -6,20 +6,20 @@ import {ASSISTANT_WARMUP_RESOURCES,createAssistantResourceCache} from '../fronte
 import {createAssistantMic,createAssistantSpeech} from '../frontend/src/assistantSpeech.js'
 const source=await readFile(new URL('../frontend/src/views/Assistant.vue',import.meta.url),'utf8')
 const tick=()=>new Promise(resolve=>setImmediate(resolve))
-function fixture({prepareAssistantPhoto = async () => 'data:image/jpeg;base64,test-photo'} = {}){
+function fixture({prepareAssistantPhoto = async () => 'data:image/jpeg;base64,test-photo', chatError} = {}){
  const requests=[],reads=[],confirmations=[]
  const user=reactive({ready:true,isLoggedIn:true,user:{id:'A'},token:'token-A'})
  const data=createAssistantResourceCache({request:key=>new Promise((resolve,reject)=>reads.push({key,resolve,reject}))})
  data.setSession('A','token-A')
  const scope=effectScope(),unmount=[]
- const bindings={ref,reactive,computed,watch,nextTick,onMounted:fn=>fn(),onUnmounted:fn=>unmount.push(fn),useRoute:()=>({query:{}}),useRouter:()=>({}),useUserStore:()=>user,assistantData:data,BASE:'',window:{location:{origin:'https://fixture.invalid'}},document:{addEventListener(){},removeEventListener(){}},ASSISTANT_WARMUP_RESOURCES,createAssistantMic,createAssistantSpeech,prepareAssistantPhoto,assistantRecordingWorkletUrl:'fixture.js',dormBuildingName:()=>'',showToast(){},showConfirmDialog:()=>new Promise(resolve=>confirmations.push(resolve)),api:(path,options)=>new Promise(resolve=>requests.push({path,options,resolve})),streamAssistantChat:(body,options)=>new Promise(resolve=>requests.push({body,options,resolve}))}
+ const bindings={ref,reactive,computed,watch,nextTick,onMounted:fn=>fn(),onUnmounted:fn=>unmount.push(fn),useRoute:()=>({query:{}}),useRouter:()=>({}),useUserStore:()=>user,assistantData:data,BASE:'',window:{location:{origin:'https://fixture.invalid'}},document:{addEventListener(){},removeEventListener(){}},ASSISTANT_WARMUP_RESOURCES,createAssistantMic,createAssistantSpeech,prepareAssistantPhoto,assistantRecordingWorkletUrl:'fixture.js',dormBuildingName:()=>'',showToast(){},showConfirmDialog:()=>new Promise(resolve=>confirmations.push(resolve)),api:(path,options)=>new Promise(resolve=>requests.push({path,options,resolve})),streamAssistantChat:(body,options)=>chatError?Promise.reject(chatError):new Promise(resolve=>requests.push({body,options,resolve}))}
  const script=source.match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import[^\n]*\n/gm,'')
- const panel=scope.run(()=>new Function(...Object.keys(bindings),script+'\nreturn {status,messages,savedMessages,showHistory,openHistory,input,canChat,canSend,attachment,choosePhoto,removePhoto,loadResource,send,clearHistory,draftTurn,partialTurn}')(...Object.values(bindings)))
+ const panel=scope.run(()=>new Function(...Object.keys(bindings),script+'\nreturn {status,messages,savedMessages,showHistory,openHistory,input,error,canChat,canSend,attachment,choosePhoto,removePhoto,loadResource,send,clearHistory,draftTurn,partialTurn}')(...Object.values(bindings)))
  return {panel,user,data,requests,reads,confirmations,dispose(){unmount.forEach(fn=>fn());scope.stop()}}
 }
 test('actual assistant view loads status on entry and only fetches saved history when requested',async()=>{
  const f=fixture();f.data.prefetch();await tick()
- f.reads.find(r=>r.key==='status').resolve({ready:true,dormBuilding:'guiyuan',usage:{dailyRemaining:5}})
+ f.reads.find(r=>r.key==='status').resolve({ready:true,dormBuilding:'guiyuan'})
  await tick()
  assert.equal(f.panel.canChat.value,true)
  assert.deepEqual(f.reads.map(row=>row.key),['status'])
@@ -30,6 +30,20 @@ test('actual assistant view loads status on entry and only fetches saved history
  await tick()
  assert.equal(f.panel.savedMessages.value[0].content,'saved old turn')
  assert.deepEqual(f.panel.messages.value,[])
+ f.dispose()
+})
+test('stale allowance does not disable the composer and a server rate limit leaves the question editable',async()=>{
+ const error=Object.assign(new Error('本分钟模型请求已达上限，请稍后重试'),{code:'rate_limit',status:429})
+ const f=fixture({chatError:error});await tick()
+ f.reads[0].resolve({ready:true,dormBuilding:'guiyuan',usage:{dailyRemaining:0,minuteRemaining:0}})
+ await tick()
+ f.panel.input.value='还有空闲机器吗'
+ assert.equal(f.panel.canSend.value,true)
+ await f.panel.send()
+ assert.equal(f.panel.error.value,error.message)
+ assert.equal(f.panel.input.value,'还有空闲机器吗')
+ assert.deepEqual(f.panel.messages.value,[])
+ assert.deepEqual(f.reads.map(row=>row.key),['status'])
  f.dispose()
 })
 test('each open assistant gets a distinct context ID and can send follow-ups in that visit',async()=>{

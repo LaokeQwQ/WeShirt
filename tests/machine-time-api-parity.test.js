@@ -19,8 +19,38 @@ async function fixture(t){
  await store.put('occupancy:b1',{m:{userId:'owner',taskId:'old',startAt:iso(T-M),endAt:iso(T+3*M)}})
  const app=createApp({store,env}),token=await issueToken('owner',env.AUTH_SECRET)
  const get=async(path,admin=false)=>{const response=await app.request(path,{headers:admin?{'x-admin-token':env.ADMIN_TOKEN}:{authorization:'Bearer '+token}});const data=await response.json();assert.equal(response.status,200,JSON.stringify(data));return data}
- return {store,get,env}
+ const take=id=>app.request('/api/tasks/'+id+'/take',{method:'POST',headers:{authorization:'Bearer '+token}})
+ return {store,get,take,env}
 }
+
+test('confirmed pickup clears suspected clothes without waiting for the next hardware sync', async t => {
+ const {store,get,take}=await fixture(t)
+ const entry=await store.get('machines:b1')
+ Object.assign(entry.board.floors[0].machines[0], { state:'idle',upstreamState:'idle',rawState:1,finishAt:null,suspectedUncollected:true })
+ await store.put('machines:b1',entry)
+ await store.put('tasks:owner',[{id:'old',machineId:'m',startAt:iso(T-30*M),endAt:iso(T-6*M)}])
+ await store.put('occupancy:b1',{m:{userId:'owner',taskId:'old',startAt:iso(T-30*M),endAt:iso(T-6*M)}})
+ assert.equal((await get('/api/machines?dorm=guiyuan')).board.floors[0].machines[0].suspectedUncollected,true)
+ const result=await take('old')
+ assert.equal(result.status,200)
+ assert.equal((await result.json()).occupancyReleased,true)
+ assert.equal((await get('/api/occupancy?dorm=guiyuan')).occupancy.m,undefined)
+ const {board}=await get('/api/machines?dorm=guiyuan')
+ assert.equal(board.updatedAt,iso(T))
+ assert.equal(board.floors[0].machines[0].state,'idle')
+ assert.equal(board.floors[0].machines[0].suspectedUncollected,false)
+})
+
+test('five-minute uncollected grace starts from confirmed completion after the local estimate', async t => {
+ const {store,get}=await fixture(t)
+ const entry=await store.get('machines:b1')
+ Object.assign(entry.board.floors[0].machines[0], {state:'idle',upstreamState:'idle',finishAt:null,suspectedUncollected:true})
+ await store.put('machines:b1',entry)
+ await store.put('tasks:owner',[{id:'old',machineId:'m',startAt:iso(T-30*M),endAt:iso(T-10*M),platformCompletedAt:iso(T-M)}])
+ await store.put('occupancy:b1',{m:{userId:'owner',taskId:'old',startAt:iso(T-30*M),endAt:iso(T-10*M)}})
+ assert.equal((await get('/api/occupancy?dorm=guiyuan')).occupancy.m.suspectedUncollected,false)
+ assert.equal((await get('/api/machines?dorm=guiyuan')).board.floors[0].machines[0].suspectedUncollected,false)
+})
 
 test('tasks, public machine board and admin use one calibrated platform deadline after repeated refreshes',async t=>{
  const {store,get}=await fixture(t)

@@ -70,7 +70,7 @@ import { processMachineFaultNotices } from '../packages/core/machine-fault-notic
 import { deliverTaskNotificationChannels } from '../packages/core/task-notification-channels.js'
 import { mobileDigest } from '../packages/core/mobile-auth.js'
 import { resolveMachineKind, normalizeMachineCategory } from '../packages/core/machine-kind.js'
-import { applyRegisteredAvailability } from '../packages/core/availability.js'
+import { applyRegisteredAvailability, isSuspectedUncollected } from '../packages/core/availability.js'
 import { observeLaundryCycle, takeMachineCycleEvidence, taskMatchesOccupancy } from '../packages/core/laundry-cycle.js'
 import { processCommunityNotices } from '../packages/core/community-notices.js'
 import { pruneCommunityMedia } from './community-media.js'
@@ -1890,10 +1890,11 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
       const ownerTasks = await readMany(store, ownerIds.map(id => ['tasks:' + id, []]))
       const tasksByUser = new Map(ownerIds.map((id, index) => [id, ownerTasks[index]]))
       board=applyRegisteredAvailability(board,{occupancy,tasksByUser})
-      const tasksByMachine = new Map(Object.entries(occupancy).map(([machineId, entry]) => {
+      const registrations = new Map(Object.entries(occupancy).map(([machineId, entry]) => {
         const tasks=tasksByUser.get(entry.userId)
-        return [machineId, Array.isArray(tasks) ? tasks.find(task => !task.platformCompletedAt && !task.done && !task.takenAt && ownsTaskOccupancy(entry, task, entry.userId)) : undefined]
+        return [machineId, Array.isArray(tasks) ? tasks.find(task => taskMatchesOccupancy(task, entry, entry.userId, machineId)) : undefined]
       }))
+      const tasksByMachine = new Map([...registrations].filter(([, task]) => task && !task.platformCompletedAt && !task.done && !task.takenAt))
       board=projectCalibratedBoard(board, calibration, { tasksByMachine })
       board.floors=(board.floors||[]).map(floor=>({...floor,machines:(floor.machines||[]).filter(machine=>!catalog.some(building=>building.enabled===false&&building.code===resolveMachineDorm(machine,slotMap,catalog)))})).filter(floor=>floor.machines.length)
       if (dorm) {
@@ -1902,6 +1903,10 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
         board.buildingName = dormBuildingName(dorm, catalog)
       }
       const visible = board.floors.flatMap((floor) => floor.machines || [])
+      const now = Date.now()
+      for (const machine of visible) {
+        machine.suspectedUncollected = isSuspectedUncollected(machine, registrations.get(String(machine.id)), board.updatedAt, now)
+      }
       board.total = visible.length
       board.idle = visible.filter((m) => m.state === 'idle').length
       board.occupied = visible.filter((m) => ['occupied', 'abnormal'].includes(m.state)).length
@@ -2059,7 +2064,7 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
         delete next[task.machineId]
         await store.put(occupancyKey, next)
       }
-      return { task, changed: changed || released }
+      return { task, released: Boolean(released), changed: changed || released }
     })
     if (!receipt) return apiErr('not_found', '任务不存在或已删除', 404)
     const { task } = receipt
@@ -2070,7 +2075,7 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
         target: task.machineName || task.machineId,
         detail: { taskId: task.id, endAt: task.endAt },
     }))
-    return json({ ok: true, task })
+    return json({ ok: true, task, occupancyReleased: receipt.released })
   })
 
   // 登记任务（鉴权）
@@ -2433,9 +2438,7 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
       const [occ, entry, mapping] = await snapshot
       const machines = new Map((entry?.board?.floors || []).flatMap(floor => floor.machines || []).map(machine => [String(machine.id), machine]))
       const now = Date.now()
-      const snapshotAt = Date.parse(entry?.board?.updatedAt || '')
-      const freshBoard = snapshotAt <= now + 30_000 && now - snapshotAt < 180_000 &&
-        upstreamQueryFailure(entry?.board) === null
+      const snapshotAt = upstreamQueryFailure(entry?.board) === null ? entry?.board?.updatedAt : null
       const out = {}
       const machineFilter = c.req.query('machineId') || ''
       const candidates = []
@@ -2457,13 +2460,11 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
       const tasksByOwner = new Map(ownerIds.map((id, index) => [id, ownerTasks[index]]))
       for (const { machineId, machine, occupancy: o } of candidates) {
         const tasks = tasksByOwner.get(o.userId)
-        const task=(Array.isArray(tasks)?tasks:[]).find((t)=>t.id===o.taskId || (!o.taskId && t.machineId===machineId && t.startAt===o.startAt))
+        const task=(Array.isArray(tasks)?tasks:[]).find(t => taskMatchesOccupancy(t, o, o.userId, machineId))
         if (task?.done || task?.takenAt) { removals.set(machineId, o); continue }
-        const idle = machine?.state === 'idle' && (machine.upstreamState || machine.state) === 'idle'
-        const fresh = freshBoard && !machine?.health?.stale && !machine?.health?.suspectedFault && upstreamQueryFailure(machine) === null
         out[machineId] = {
           userId: o.userId,
-          suspectedUncollected: Boolean(task && idle && fresh && Date.parse(task.endAt) <= now - 300_000),
+          suspectedUncollected: isSuspectedUncollected(machine, task, snapshotAt, now),
           care: task && !task.platformCompletedAt ? { ...taskDetailsView(task), source: 'user_report' } : null,
           nick: maskNick(o.nick),
           avatar: o.avatar || '',
@@ -2480,7 +2481,7 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
         }
         if (changed) await store.put(`occupancy:${buildingId}`, next)
       })
-      return json({ occupancy: out })
+      return json({ occupancy: out }, 200, { 'Cache-Control': 'no-store' })
     } catch (e) {
       recordRequestFailure(c, e)
       if (e?.code === 'site_store_unavailable') return apiErr(e.code, '登记信息暂不可用，请稍后重试', 503)

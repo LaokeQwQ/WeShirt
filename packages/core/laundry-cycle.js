@@ -12,9 +12,11 @@ export async function takeMachineCycleEvidence(machine) {
     ...(platformStartedAt ? { platformStartedAt } : {}),
   }
 }
-export function taskMatchesOccupancy(task, occupancy, userId) {
-  if (!occupancy || occupancy.userId !== userId) return false
+export function taskMatchesOccupancy(task, occupancy, userId, machineId) {
+  if (!task || !occupancy || occupancy.userId !== userId) return false
+  if (machineId != null && task.machineId != null && String(task.machineId) !== String(machineId)) return false
   if (occupancy.taskId) return occupancy.taskId === task.id
+  if (machineId != null && task.machineId == null) return false
   return Boolean(occupancy.startAt && occupancy.startAt === task.startAt)
 }
 

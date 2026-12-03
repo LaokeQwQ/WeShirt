@@ -1,5 +1,16 @@
+import { upstreamQueryFailure } from './upstream-query.js'
+
 // 用户登记是可用性依据，不是设备遥测。仅投影公开状态，不写入任务或占用表。
 const MAX_REPORTED_MS = 4 * 60 * 60000
+
+export function isSuspectedUncollected(machine, task, snapshotAt, now) {
+  if (!task || task.done || task.takenAt || task.cancelled || machine?.state !== 'idle' ||
+      (machine.upstreamState || machine.state) !== 'idle' || machine.health?.stale ||
+      machine.health?.suspectedFault || machine.health?.confirmedFault || upstreamQueryFailure(machine) !== null) return false
+  const observed = Date.parse(snapshotAt || '')
+  const finished = Date.parse(task.platformCompletedAt || task.endAt || '')
+  return observed <= now + 30_000 && now - observed < 180_000 && finished <= now - 300_000
+}
 
 function clearOldProjection(machine) {
   if (machine.availabilitySource !== 'user_report') return machine
