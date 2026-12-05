@@ -110,7 +110,7 @@ async function fixture(t, options = {}) {
     outgoing.on('error', reject)
     outgoing.end(body)
   })
-  return { calls, rows, service, request }
+  return { calls, rows, service, request, staticRoot }
 }
 
 test('production serves guarded same-origin API and files with separate cache policies', async t => {
@@ -332,4 +332,39 @@ test('bridge config rejects unsafe URLs or secrets and never falls back to direc
   const { store } = cloudBaseStorage(options)
   await assert.rejects(store.get('meta:site'), { code: 'site_store_unavailable', siteStoreFailure: 'http_403' })
   assert.deepEqual(calls, ['bridge'])
+})
+
+test('serves apple-app-site-association as HTTP 200 JSON without redirects when APNS_TEAM_ID is configured, and 404 otherwise', async t => {
+  const unconfigured = await fixture(t)
+  const miss = await unconfigured.request('/.well-known/apple-app-site-association')
+  assert.equal(miss.status, 404)
+
+  const configured = await fixture(t, { env: { APNS_TEAM_ID: 'TEAM123456', APNS_BUNDLE_ID: 'com.laoke.weshirt' } })
+  const hit = await configured.request('/.well-known/apple-app-site-association')
+  assert.equal(hit.status, 200)
+  assert.match(hit.headers.get('content-type') || '', /^application\/json/i)
+  assert.equal(hit.headers.get('x-content-type-options'), 'nosniff')
+  const aasa = await hit.json()
+  assert.deepEqual(aasa.applinks.details[0].appIDs, ['TEAM123456.com.laoke.weshirt'])
+  assert.ok(aasa.applinks.details[0].components.some(item => item['/'] === '/auth/ios-callback*'))
+
+  const head = await configured.request('/.well-known/apple-app-site-association', { method: 'HEAD' })
+  assert.equal(head.status, 200)
+  const postDenied = await configured.request('/.well-known/apple-app-site-association', { method: 'POST' })
+  assert.equal(postDenied.status, 405)
+
+  const fallback = await configured.request('/auth/ios-callback?code=sample')
+  assert.equal(fallback.status, 200)
+  assert.match(fallback.headers.get('content-type') || '', /^text\/html/i)
+  assert.equal(fallback.headers.get('cache-control'), 'no-store')
+  assert.match(await fallback.text(), /WeShirt/)
+})
+
+test('serves /updates/ios/latest.json with Cache-Control: no-store', async t => {
+  const fx = await fixture(t)
+  await mkdir(join(fx.staticRoot, 'updates', 'ios'), { recursive: true })
+  await writeFile(join(fx.staticRoot, 'updates', 'ios', 'latest.json'), '{"version":"0.1.0","build":1}')
+  const res = await fx.request('/updates/ios/latest.json')
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get('cache-control'), 'no-store')
 })

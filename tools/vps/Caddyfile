@@ -1,5 +1,5 @@
 {$WESHIRT_DOMAIN} {
-	@assets not path /api /api/* /channel /updates/android/*.apk
+	@assets not path /api /api/* /channel /updates/android/*.apk /.well-known/apple-app-site-association
 	encode @assets zstd gzip
 	@download path /download
 	redir @download /download/ 308
