@@ -400,7 +400,7 @@ async function audit(store, ev) {
  */
 // 昵称唯一：默认昵称（钉钉名/随机名）撞了就自动加序号，
 // 手改昵称撞了直接拒绝 —— 群里 @ 人、留言板 @ 都靠昵称区分，重名很坑。
-async function ensureUniqueNick(store, nick, excludeId = '') {
+export async function ensureUniqueNick(store, nick, excludeId = '') {
   const base = String(nick || '').trim().slice(0, 14) || '同学'
   const entries = await store.list('user:').catch(() => [])
   const taken = new Set(
@@ -1302,7 +1302,19 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
   const moderation = createContentModeration({ env, atomicStore: mobileAtomicStore, ...moderationOptions })
   configureMachineDocuments(store,{env,atomicStore:mobileAtomicStore})
   const adminAccessCodes = createAdminAccessCodes({ atomicStore: mobileAtomicStore, authSecret: env.AUTH_SECRET })
-  const mobileAuth = createMobileAuth({ store, env, atomicStore: mobileAtomicStore, identityProvider: mobile.identityProvider, now: mobile.now })
+  const mobileAuth = createMobileAuth({
+    store,
+    env,
+    atomicStore: mobileAtomicStore,
+    identityProvider: mobile.identityProvider,
+    directoryProvider: mobile.directoryProvider || (async () => {
+      const dingMod = await import('../packages/core/dingtalk.js')
+      return dingMod.createDingTalk(await loadDingTalkRuntime(store, baseEnv))
+    }),
+    nickFromDing,
+    ensureUniqueNick,
+    now: mobile.now,
+  })
   const mobilePush = createMobilePush({store,env,atomicStore:mobileAtomicStore,...(mobile.pushTransports?{transports:mobile.pushTransports}:{})})
   app.use('/api/*', async (c, next) => {
     c.set('mobileAuthService', mobileAuth)
