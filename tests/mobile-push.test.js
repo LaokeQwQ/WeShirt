@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { createMobilePush, createMobilePushTransports, mobileNoticeData, umengMD5 } from '../packages/core/mobile-push.js'
+import { mobileDigest } from '../packages/core/mobile-auth.js'
 import { createMemoryStore } from '../packages/core/store.js'
 import { createApp } from '../server/app.js'
 import { issueToken } from '../packages/core/auth.js'
@@ -262,4 +263,85 @@ test('APNs provider receives pushEnvironment context in deliver and testInstalla
   assert.equal(laCalls.at(-1).spec.event, 'end')
   const remaining = await atomicStore.get('mobile:live-activity:u_ios:t_ios_1')
   assert.deepEqual(remaining?.value?.entries || [], [])
+})
+
+test('mobile routes expose platforms.ios config, register APNs installation, and bind/unbind live activity tokens', async () => {
+  const store = createMemoryStore(), atomicStore = atomicFixture()
+  await store.put('user:u_ios_r', { id: 'u_ios_r', dingUnionId: 'u_ios_union', dingUserId: 'ding_ios_r', nick: '果果同学', dormBuilding: 'guiyuan' })
+  await store.put('userByUnionId:u_ios_union', 'u_ios_r')
+  await store.put('tasks:u_ios_r', [{ id: 't_la_1', machineId: '1F-01', startAt: new Date().toISOString(), endAt: new Date(Date.now() + 600000).toISOString(), done: false }])
+  const app = createApp({
+    store,
+    env: {
+      AUTH_SECRET: 'unit-test-secret-long-enough-1234',
+      MOBILE_AUTH_ENABLED: 'true',
+      MOBILE_PUSH_ENABLED: 'true',
+      DINGTALK_MOBILE_CLIENT_ID: 'native-client',
+      DINGTALK_MOBILE_CLIENT_SECRET: 'native-secret-long-enough',
+      DINGTALK_MOBILE_REDIRECT_URI: 'https://weshirt.example.org/auth/ios-callback',
+      APNS_ALLOW_SANDBOX: 'true',
+    },
+    mobile: {
+      atomicStore,
+      identityProvider: { async exchange() { return { unionId: 'u_ios_union' } } },
+      pushTransports: {
+        apns: async () => ({ ok: true }),
+        apnsLiveActivity: async () => ({ ok: true }),
+      },
+    },
+  })
+
+  const cfgRes = await app.request('/api/mobile/config?platform=ios')
+  assert.equal(cfgRes.status, 200)
+  const cfg = await cfgRes.json()
+  assert.equal(cfg.platforms.ios.bundleId, 'com.laoke.weshirt')
+  assert.equal(cfg.platforms.ios.authEnabled, true)
+  assert.deepEqual(cfg.platforms.ios.pushProviders, ['apns'])
+  assert.equal(cfg.platforms.ios.liveActivityEnabled, true)
+
+  const inst = 'installation_ios_route01', state = 'state_ios_route_000001', verifier = 'V'.repeat(64)
+  const ch = await (await app.request('/api/mobile/auth/challenge', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ installationId: inst, state, codeChallenge: await mobileDigest(verifier), platform: 'ios', bundleId: 'com.laoke.weshirt' }),
+  })).json()
+  const session = await (await app.request('/api/mobile/auth/exchange', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ challengeId: ch.challengeId, state, codeVerifier: verifier, authCode: 'code_ios' }),
+  })).json()
+
+  const putInst = await app.request(`/api/mobile/installations/${inst}`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${session.accessToken}` },
+    body: JSON.stringify({
+      provider: 'apns', token: 'a'.repeat(64), notificationsEnabled: true, appVersion: '0.1.0',
+      platform: 'ios', pushEnvironment: 'sandbox', liveActivityPushToStartToken: 'b'.repeat(64),
+    }),
+  })
+  assert.equal(putInst.status, 200)
+  const instBody = await putInst.json()
+  assert.equal(instBody.installation.provider, 'apns')
+  assert.equal(instBody.installation.pushEnvironment, 'sandbox')
+  assert.equal(instBody.installation.liveActivityPushToStartRegistered, true)
+  assert.equal(JSON.stringify(instBody).includes('a'.repeat(64)), false)
+  assert.equal(JSON.stringify(instBody).includes('b'.repeat(64)), false)
+
+  const putLa = await app.request('/api/mobile/live-activities/t_la_1', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${session.accessToken}` },
+    body: JSON.stringify({ installationId: inst, activityToken: 'c'.repeat(64), pushEnvironment: 'sandbox' }),
+  })
+  assert.equal(putLa.status, 200)
+
+  const wrongInst = await app.request('/api/mobile/live-activities/t_la_1', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${session.accessToken}` },
+    body: JSON.stringify({ installationId: 'installation_other_99999', activityToken: 'c'.repeat(64), pushEnvironment: 'sandbox' }),
+  })
+  assert.equal(wrongInst.status, 403)
+
+  const delLa = await app.request(`/api/mobile/live-activities/t_la_1?installationId=${inst}`, {
+    method: 'DELETE',
+    headers: { authorization: `Bearer ${session.accessToken}` },
+  })
+  assert.equal(delLa.status, 200)
 })
