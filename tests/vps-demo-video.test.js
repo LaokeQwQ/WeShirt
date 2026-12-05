@@ -34,6 +34,7 @@ test('video is private to a short same-origin playback granted by the download p
   const { send, ticket, advance } = await fixture(t)
   assert.equal((await send(video)).status, 403)
   assert.equal((await send(endpoint, { method: 'POST', headers: { Origin: 'https://other.example.org' } })).status, 403)
+  assert.equal((await send(endpoint, { method: 'POST', headers: { Origin: origin, 'Content-Length': '1' }, body: 'x' })).status, 400)
   assert.equal((await ticket({ peer: '192.0.2.1' })).status, 403)
   assert.equal((await ticket({ ip: '192.0.2.1, 192.0.2.2' })).status, 403)
   const response = await ticket()

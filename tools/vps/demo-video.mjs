@@ -131,7 +131,9 @@ export function createDemoVideo({ origin, secret, file, now = Date.now, limits =
     if (!ip || site && site !== 'same-origin') return reply(request, 403, 'demo_origin_required')
     if (pathname === ticketPath) {
       if (request.method !== 'POST') return reply(request, 405, 'method_not_allowed', { Allow: 'POST' })
-      if (request.headers.get('origin') !== origin || request.body !== null) return reply(request, 403, 'demo_origin_required')
+      const length = request.headers.get('content-length')
+      if (request.headers.get('origin') !== origin) return reply(request, 403, 'demo_origin_required')
+      if (request.headers.has('transfer-encoding') || length !== null && length !== '0') return reply(request, 400, 'demo_unexpected_body')
       if (!issue(ip)) return reply(request, 429, 'demo_rate_limit', { 'Retry-After': '600' })
       if (!await fileSize()) return reply(request, 503, 'demo_unavailable')
       const data = (seconds() + ticketTtl) + '.' + randomBytes(16).toString('base64url')
