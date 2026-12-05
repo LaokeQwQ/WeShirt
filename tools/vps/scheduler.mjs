@@ -38,7 +38,6 @@ export async function runExclusively(database, job, { timeoutMs = 0, unlockTimeo
           releaseClient(broken)
           reject(error)
         }, timeoutMs)
-        timer.unref?.()
       })
     : null
 
@@ -84,7 +83,6 @@ export async function runExclusively(database, job, { timeoutMs = 0, unlockTimeo
           unlockPromise,
           new Promise((_, reject) => {
             unlockTimer = setTimeout(() => reject(makeTimeoutError('scheduled_sync_unlock_timeout')), unlockTimeoutMs)
-            unlockTimer.unref?.()
           }),
         ])
       } catch (error) {

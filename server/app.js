@@ -641,7 +641,6 @@ async function probeAnonReadable(env) {
       response?.body?.cancel?.().catch?.(() => {})
       abortReject?.()
     }, timeoutMs)
-    timer.unref?.()
     response = await Promise.race([
       fetch(`${base}/position/floorCodeList?positionId=${encodeURIComponent(pid)}`, {
         signal: ctrl ? ctrl.signal : undefined,
@@ -717,7 +716,6 @@ function withDeadline(promise, ms, code = 'sync_timeout') {
         error.code = code
         reject(error)
       }, ms)
-      timer.unref?.()
     }),
   ]).finally(() => clearTimeout(timer))
 }

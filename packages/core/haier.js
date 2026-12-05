@@ -159,7 +159,6 @@ const sleep = (ms, signal) => new Promise((resolve, reject) => {
   if (signal?.aborted) { reject(new Error('HAIER aborted')); return }
   const onAbort = () => { clearTimeout(timer); reject(new Error('HAIER aborted')) }
   const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve() }, ms)
-  timer.unref?.()
   signal?.addEventListener('abort', onAbort, { once: true })
 })
 
