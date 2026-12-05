@@ -1,9 +1,12 @@
-import { randomUUID } from 'node:crypto'
 import { gunzipSync, gzipSync } from 'node:zlib'
 import WebSocket from 'ws'
+import {
+  DEFAULT_VOLCENGINE_ASR_RESOURCE_ID,
+  DEFAULT_VOLCENGINE_ASR_URL,
+  volcengineAsrConfig,
+} from './volcengine-asr-config.js'
 
-export const DEFAULT_VOLCENGINE_ASR_URL = 'wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async'
-export const DEFAULT_VOLCENGINE_ASR_RESOURCE_ID = 'volc.seedasr.sauc.duration'
+export { DEFAULT_VOLCENGINE_ASR_RESOURCE_ID, DEFAULT_VOLCENGINE_ASR_URL, volcengineAsrConfig }
 
 export const VOLCENGINE_HEADER_BYTE0 = 0x11
 export const MSG_FULL_CLIENT_REQUEST = 0x1
@@ -31,30 +34,7 @@ export class VolcengineASRError extends Error {
   }
 }
 
-export function volcengineAsrConfig(env = process.env) {
-  const apiKey = typeof env?.VOLCENGINE_ASR_API_KEY === 'string' ? env.VOLCENGINE_ASR_API_KEY.trim() : ''
-  const resourceId = typeof env?.VOLCENGINE_ASR_RESOURCE_ID === 'string' && env.VOLCENGINE_ASR_RESOURCE_ID.trim()
-    ? env.VOLCENGINE_ASR_RESOURCE_ID.trim()
-    : DEFAULT_VOLCENGINE_ASR_RESOURCE_ID
-  const rawUrl = typeof env?.VOLCENGINE_ASR_URL === 'string' && env.VOLCENGINE_ASR_URL.trim()
-    ? env.VOLCENGINE_ASR_URL.trim()
-    : DEFAULT_VOLCENGINE_ASR_URL
-  let validUrl = false
-  try {
-    const parsed = new URL(rawUrl)
-    validUrl = parsed.protocol === 'wss:' || parsed.protocol === 'ws:'
-  } catch {
-    validUrl = false
-  }
-  return {
-    configured: Boolean(apiKey) && validUrl,
-    apiKey,
-    resourceId,
-    url: validUrl ? rawUrl : DEFAULT_VOLCENGINE_ASR_URL,
-  }
-}
-
-export function buildVolcengineHandshakeHeaders(config, connectId = randomUUID()) {
+export function buildVolcengineHandshakeHeaders(config, connectId = crypto.randomUUID()) {
   return {
     'x-api-key': config.apiKey,
     'X-Api-Resource-Id': config.resourceId,
@@ -245,7 +225,7 @@ export function computePcm16Rms(pcmBytes) {
 export function createVolcengineAsrSession({
   env = process.env,
   uid = 'anonymous',
-  connectId = randomUUID(),
+  connectId = crypto.randomUUID(),
   wsFactory,
   onReady = () => {},
   onResult = () => {},

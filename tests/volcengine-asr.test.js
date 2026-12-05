@@ -19,7 +19,7 @@ import {
 } from '../packages/core/volcengine-asr.js'
 import { createMemoryStore } from '../packages/core/store.js'
 import { createApp } from '../server/app.js'
-import { attachAssistantSpeechServer } from '../server/assistant-speech.js'
+import { attachAssistantSpeechServer } from '../server/assistant-speech-relay.js'
 import { assistantRefusalGuard } from '../server/assistant-refusal.js'
 
 const TEST_SECRET = 'test-auth-secret-for-volcengine-asr-unit-tests'

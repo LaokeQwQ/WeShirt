@@ -104,12 +104,14 @@ export function buildApnsLiveActivityRequest(spec = {}, { bundleId, nowSec }) {
   }
 }
 
+const loadNodeBuiltin = specifier => import(specifier)
+
 function createHttp2Pool() {
   const sessions = new Map()
   async function getSession(origin) {
     const existing = sessions.get(origin)
     if (existing && !existing.closed && !existing.destroyed) return existing
-    const http2 = await import('node:http2')
+    const http2 = await loadNodeBuiltin('node:http2')
     const client = http2.connect(origin)
     const drop = () => { if (sessions.get(origin) === client) sessions.delete(origin) }
     client.on('error', drop)
