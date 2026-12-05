@@ -2,13 +2,14 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="description" content="下载 WeShirt，查看洗衣机状态、登记洗衣，添加桌面小组件。">
   <meta name="color-scheme" content="light dark">
   <title>下载 WeShirt</title>
   <link rel="icon" href="./icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="./style.css">
   <script src="./release.js" defer></script>
+  <script src="./demo.js" defer></script>
 </head>
 <body>
   <main>
@@ -36,15 +37,22 @@
         <span>3 分钟</span>
       </div>
       <div class="demo-stage">
-        <button id="demo-play" type="button" aria-describedby="demo-status">
-          <span class="demo-play-icon" aria-hidden="true"></span>
-          <span id="demo-action">播放演示视频</span>
-        </button>
-        <video id="demo-video" aria-label="WeShirt 产品演示" controls controlslist="nodownload" playsinline preload="none" tabindex="0" hidden></video>
+        <div id="player_ee70ecb8d5f05dd9" class="demo-player" role="region" aria-label="WeShirt 产品演示播放器" tabindex="-1"></div>
+        <img class="demo-poster" src="./demo-cover.webp" alt="" width="1280" height="720" loading="lazy" decoding="async">
+        <button id="demo-play" class="demo-action" type="button" aria-label="播放产品演示" hidden><span aria-hidden="true"></span></button>
+        <button id="demo-retry" class="demo-action" type="button" aria-describedby="demo-status" hidden>重新加载视频</button>
       </div>
       <p id="demo-status" role="status"></p>
     </section>
     <footer>洗衣机状态来自海乐生活公开数据。</footer>
   </main>
+  <dialog id="wechat-download-guide" aria-labelledby="wechat-download-title" aria-describedby="wechat-download-instructions">
+    <div class="wechat-guide-hint" aria-hidden="true">右上角菜单 <span>↗</span></div>
+    <div class="wechat-guide-content">
+      <h2 id="wechat-download-title">在浏览器中打开</h2>
+      <p id="wechat-download-instructions">点击微信右上角「…」，选择<strong>「在浏览器中打开」</strong>，再点击下载 APK。</p>
+      <form method="dialog"><button type="submit" autofocus>知道了</button></form>
+    </div>
+  </dialog>
 </body>
 </html>

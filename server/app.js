@@ -3351,18 +3351,18 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
       const knownId = me.unionId ? await store.get(`userByUnionId:${me.unionId}`,null) : null
       const knownUser = knownId ? await store.get(`user:${knownId}`,null) : null
       let dingUserId = knownUser?.dingUnionId === me.unionId ? knownUser.dingUserId || '' : ''
-      if (!dingUserId && me.unionId) {
-        const r = await dt.getUserIdByUnionId(me.unionId)
-        if (r.ok && r.userId) dingUserId = r.userId
-        else if (!r.ok) warn('getbyunionid 失败:', r.err)
+      if (!dingUserId) {
+        const byUnion = me.unionId ? await dt.getUserIdByUnionId(me.unionId) : null
+        const byMobile = !byUnion?.ok && me.mobile ? await dt.getUserIdByMobile(me.mobile) : null
+        dingUserId = byUnion?.userId || byMobile?.userId || ''
+        if (!dingUserId) {
+          const result = byUnion || byMobile
+          if (result?.err === 'member_not_found') {
+            return back('account_not_in_org', { status: 403, category: 'member_not_found' })
+          }
+          return back('directory_unavailable', { status: result?.status === 503 ? 503 : 502, category: result?.err || 'missing_identity' })
+        }
       }
-      if (!dingUserId && me.mobile) {
-        const r = await dt.getUserIdByMobile(me.mobile)
-        if (r.ok && r.userId) dingUserId = r.userId
-        else if (!r.ok) warn('getbymobile 失败:', r.err)
-      }
-      // 换不到企业内 userId 就没法发私聊，也就没法当身份用 —— 直接拒绝，别放半个账号进来
-      if (!dingUserId) return back('no_userid')
 
       // 手机号兜底：/contact/users/me 不返回 mobile，用通讯录接口再查一次
       let mobile = me.mobile || knownUser?.mobile || ''

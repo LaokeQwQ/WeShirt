@@ -56,6 +56,19 @@ export async function getSiteConfig(store) {
 }
 function publicSite(site) { return { name: site.name, iconUrl: site.iconUrl, schoolLabel: site.schoolLabel, buildings: site.buildings.filter(building=>building.enabled!==false) } }
 
+function publicDingTalkJoinUrl(value) {
+  if (typeof value !== 'string' || value.length > 2048 || /[\\\u0000-\u001f\u007f]/.test(value)) return ''
+  let url
+  try { url = new URL(value) } catch { return '' }
+  if (url.origin !== 'https://h5.dingtalk.com' || url.pathname !== '/invite-page/index.html' || url.username || url.password || url.hash) return ''
+  for (const field of url.searchParams.keys()) if (!['corpId', 'inviteCode', 'dtaction', 'org_name'].includes(field)) return ''
+  const corporateIds = url.searchParams.getAll('corpId')
+  const inviteCodes = url.searchParams.getAll('inviteCode')
+  if (corporateIds.length !== 1 || !/^ding[A-Za-z0-9_-]{8,100}$/.test(corporateIds[0])) return ''
+  if (inviteCodes.length !== 1 || !/^[A-Za-z0-9_-]{4,128}$/.test(inviteCodes[0])) return ''
+  return url.href
+}
+
 export async function checkSiteAdmin(c, store, secret) {
   const key = String(secret || '').trim()
   if (key.length < 16) return false
@@ -121,6 +134,7 @@ function validateCredentials(input) {
 
 export function registerSiteRoutes(app, { store, env = {}, checkAdmin, checkSuperAdmin }) {
   const boardUrl = publicBoardReadUrl(env.PUBLIC_BOARD_READ_URL)
+  const dingTalkJoinUrl = publicDingTalkJoinUrl(env.DINGTALK_ORGANIZATION_JOIN_URL)
   const access = (c) => siteAccess(c, { store, env, checkAdmin, checkSuperAdmin })
   const adminResult = async (permission) => {
     const [site, list, runtime] = await Promise.all([getSiteConfig(store), store.get(ADMINS_KEY, []), loadSiteRuntime(store, env)])
@@ -130,7 +144,11 @@ export function registerSiteRoutes(app, { store, env = {}, checkAdmin, checkSupe
     }))
     return { site, admins, credentials: credentialFlags(runtime), permissions: { superAdmin: permission.superAdmin, manageSite: permission.superAdmin || permission.role === 'admin', manageAdmins: permission.superAdmin, manageVolunteers: permission.superAdmin || permission.role === 'admin', manageCredentials: permission.superAdmin }, role: permission.role }
   }
-  app.get('/api/site', async () => json({ ...publicSite(await getSiteConfig(store)), ...(boardUrl ? { publicBoardReadUrl: boardUrl } : {}) }))
+  app.get('/api/site', async () => json({
+    ...publicSite(await getSiteConfig(store)),
+    ...(boardUrl ? { publicBoardReadUrl: boardUrl } : {}),
+    ...(dingTalkJoinUrl ? { dingTalkJoinUrl } : {}),
+  }))
   app.get('/api/admin/site', async (c) => {
     const permission = await access(c)
     if (!permission.allowed) return apiErr('unauthorized', '需要管理员登录', 401)
