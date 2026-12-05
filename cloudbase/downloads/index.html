@@ -30,6 +30,20 @@
         <p>开发中</p>
       </article>
     </section>
+    <section class="demo" aria-labelledby="demo-title">
+      <div class="demo-heading">
+        <h2 id="demo-title">产品演示</h2>
+        <span>3 分钟</span>
+      </div>
+      <div class="demo-stage">
+        <button id="demo-play" type="button" aria-describedby="demo-status">
+          <span class="demo-play-icon" aria-hidden="true"></span>
+          <span id="demo-action">播放演示视频</span>
+        </button>
+        <video id="demo-video" aria-label="WeShirt 产品演示" controls controlslist="nodownload" playsinline preload="none" tabindex="0" hidden></video>
+      </div>
+      <p id="demo-status" role="status"></p>
+    </section>
     <footer>洗衣机状态来自海乐生活公开数据。</footer>
   </main>
 </body>

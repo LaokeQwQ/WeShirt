@@ -23,6 +23,20 @@ h2 svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-wid
 .download { display: inline-flex; padding: 11px 18px; margin-top: 20px; min-height: 44px; align-items: center; border-radius: 11px; font-weight: 600; background: var(--blue); color: #fff; text-decoration: none; }
 .download[hidden] { display: none; }
 .download:focus-visible { outline: 2px solid var(--text); outline-offset: 3px; }
+.demo { margin-top: 36px; }
+.demo-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+.demo-heading span { font-size: .875rem; color: var(--muted); }
+.demo-stage { position: relative; aspect-ratio: 16 / 9; overflow: hidden; border-radius: 18px; background: #13233d; }
+#demo-play, #demo-video { position: absolute; inset: 0; width: 100%; height: 100%; }
+#demo-play { display: grid; align-content: center; justify-items: center; gap: 13px; border: 0; background: #13233d; color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
+#demo-play[hidden], #demo-video[hidden] { display: none; }
+#demo-play:not(:disabled):hover { background: #1c3357; }
+#demo-play:disabled { cursor: wait; }
+#demo-play:focus-visible, #demo-video:focus-visible { outline: 2px solid #fff; outline-offset: -5px; }
+.demo-play-icon { display: grid; place-items: center; width: clamp(48px, 9vw, 64px); aspect-ratio: 1; border: 1px solid #8299be; border-radius: 50%; background: #254471; }
+.demo-play-icon::before { content: ""; width: 13px; height: 16px; margin-left: 3px; background: currentColor; clip-path: polygon(0 0, 100% 50%, 0 100%); }
+#demo-status { margin-top: 12px; font-size: .875rem; line-height: 1.55; color: var(--muted); }
+#demo-status:empty { margin: 0; }
 footer { margin-top: 28px; font-size: .875rem; line-height: 1.6; color: var(--muted); }
 @media (max-width: 500px) { header { gap: 14px; } .mark { width: 56px; height: 56px; } .platforms { grid-template-columns: 1fr; } }
 @media (prefers-color-scheme: dark) {

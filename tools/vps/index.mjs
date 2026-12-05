@@ -9,6 +9,7 @@ import { attachRelayServer, createStateReader, publicOrigin as relayOrigin } fro
 import { serveCloudBaseRun } from '../cloudbase-run/service.mjs'
 import { createVpsDatabase, createVpsDatabaseStores, verifyVpsDatabase } from './database.mjs'
 import { startVpsScheduler } from './scheduler.mjs'
+import { createDemoVideo } from './demo-video.mjs'
 
 function report(code, status = 503) {
   console.error(JSON.stringify({ service: 'weshirt-vps', code, status, eventId: 'evt_' + randomBytes(12).toString('hex') }))
@@ -57,7 +58,8 @@ export function startVpsService({ runtime, database, storage, staticRoot, port, 
     __VPS_IN_PROCESS__: true,
     __SYNC_DIAGNOSTICS__: () => stop?.getStats?.() || null,
   }
-  const service = serveCloudBaseRun({ env: serviceEnv, staticRoot, storage, refreshOnRequest: false, onError }, { hostname, port })
+  const publicMedia = createDemoVideo({ origin: origin.origin, secret: env.AUTH_SECRET, file: env.WESHIRT_DEMO_VIDEO_FILE || '/var/lib/weshirt/demo/WeShirt-demo.mp4' })
+  const service = serveCloudBaseRun({ env: serviceEnv, staticRoot, storage, refreshOnRequest: false, onError, publicMedia }, { hostname, port })
   // Route WebSocket upgrades cleanly between `/api/assistant/speech/stream` (Volcengine ASR relay)
   // and `/channel` (community channel relay) without either handler rejecting the other's path.
   const channelUpgradeRouter = new EventEmitter()
