@@ -221,3 +221,22 @@ test('HTTP所有私有接口拒绝匿名，预览公开仅返回脱敏数据，�
   assert.equal((await routes.get('POST /api/social/contact')(context('a', 'x'.repeat(9000)))).status, 413)
   assert.equal((await routes.get('POST /api/social/contact')(context('a', { toUserId: 'b', template: 'forgot' }))).status, 403)
 })
+
+test('respondPickup complete invokes onTaskCompleted outside the task-state lock', async () => {
+  const store = createMemoryStore()
+  const completed = []
+  await store.put('user:u_owner', { id: 'u_owner', nick: '主人', dormBuilding: 'guiyuan' })
+  await store.put('user:u_friend', { id: 'u_friend', nick: '好友', dormBuilding: 'guiyuan' })
+  await store.put('social:friends:u_owner', [{ userId: 'u_friend', at: new Date().toISOString() }])
+  await store.put('social:friends:u_friend', [{ userId: 'u_owner', at: new Date().toISOString() }])
+  await store.put('tasks:u_owner', [{ id: 't_pick_1', machineId: '1F-01', startAt: new Date().toISOString(), endAt: new Date(Date.now() + 60000).toISOString(), done: false }])
+  const service = createSocialService({
+    store,
+    onTaskCompleted: async (ownerId, taskId) => { completed.push({ ownerId, taskId }) },
+  })
+  const created = await service.requestPickup('u_owner', { friendId: 'u_friend', taskId: 't_pick_1' })
+  await service.respondPickup('u_friend', created.request.id, 'accept')
+  assert.equal(completed.length, 0)
+  await service.respondPickup('u_friend', created.request.id, 'complete')
+  assert.deepEqual(completed, [{ ownerId: 'u_owner', taskId: 't_pick_1' }])
+})
