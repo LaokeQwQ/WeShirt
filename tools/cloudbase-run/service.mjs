@@ -73,7 +73,7 @@ function staticApp(staticRoot) {
     await next()
     if (c.res.status >= 400) return
     const path = c.req.path
-    const revalidate = path === '/' || path === '/index.html' || path === '/sw.js' || path === '/manifest.json'
+    const revalidate = path === '/' || path === '/index.html' || path === '/sw.js' || path === '/manifest.json' || path.startsWith('/download/')
     c.header('Cache-Control', path === otaManifest || path === iosManifest ? 'no-store'
       : revalidate ? 'no-cache'
         : otaApk.test(path) ? 'public, max-age=86400, immutable'
@@ -151,7 +151,7 @@ function createBackgroundWork(onError) {
 
 export function createCloudBaseRun({
   env = {}, rdb, staticRoot, storageFetch, nextSmokeChunk = signal => delay(200, undefined, { signal }),
-  storage, refreshOnRequest = true,
+  storage, refreshOnRequest = true, publicMedia,
   onError = category => console.warn('[weshirt-run]', category),
 } = {}) {
   const origin = publicOrigin(env.WESHIRT_PUBLIC_ORIGIN)
@@ -177,7 +177,7 @@ export function createCloudBaseRun({
   })
   const assets = staticApp(staticRoot)
   const execution = { waitUntil }
-  function fetch(request) {
+  async function fetch(request, context) {
     const { method } = request
     const incoming = new URL(request.url)
     const { pathname, search } = incoming
@@ -186,6 +186,9 @@ export function createCloudBaseRun({
     if (!hosts.has(incoming.host.toLowerCase()) || host && !hosts.has(host.toLowerCase())) return safeReply(method, 421, 'invalid_host')
 
     if (staging && !matchesStagingSecret(request, stagingSecret)) return safeReply(method, 401, 'unauthorized')
+    if (!staging && publicMedia && (pathname === '/api/public-demo/play' || pathname.startsWith('/media/demo/'))) {
+      return publicMedia(request, context)
+    }
     if (pathname === '/__staging/sse') {
       if (!staging || search) return safeReply(method, 404, 'not_found')
       return method === 'GET' ? smokeStream(request.signal, nextSmokeChunk) : safeReply(method, 405, 'method_not_allowed')
