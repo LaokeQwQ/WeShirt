@@ -1,9 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createHash, createPrivateKey } from 'node:crypto'
 import { createMobilePush, createMobilePushTransports, mobileNoticeData, umengMD5 } from '../packages/core/mobile-push.js'
+import { mobileDigest } from '../packages/core/mobile-auth.js'
 import { createMemoryStore } from '../packages/core/store.js'
-import { createApp } from '../server/app.js'
+import { createApp, runSync } from '../server/app.js'
 import { issueToken } from '../packages/core/auth.js'
 
 function atomicFixture(now = Date.now) {
@@ -15,8 +16,9 @@ function atomicFixture(now = Date.now) {
 }
 test('FCM uses signed service-account OAuth and HTTPv1 data payload, and removes only UNREGISTERED tokens', async () => {
   const pair = await crypto.subtle.generateKey({ name:'RSASSA-PKCS1-v1_5', modulusLength:2048, publicExponent:new Uint8Array([1,0,1]), hash:'SHA-256' },true,['sign','verify'])
-  const privateKey=Buffer.from(await crypto.subtle.exportKey('pkcs8',pair.privateKey)).toString('base64')
-  const account={type:'service_account',project_id:'weshirt-test',client_email:'sender@weshirt-test.iam.gserviceaccount.com',private_key:'-----BEGIN PRIVATE KEY-----\n'+privateKey+'\n-----END PRIVATE KEY-----'}
+  const privateKeyDer=Buffer.from(await crypto.subtle.exportKey('pkcs8',pair.privateKey))
+  const privateKeyPem=createPrivateKey({key:privateKeyDer,format:'der',type:'pkcs8'}).export({type:'pkcs8',format:'pem'}).toString()
+  const account={type:'service_account',project_id:'weshirt-test',client_email:'sender@weshirt-test.iam.gserviceaccount.com',private_key:privateKeyPem}
   const calls=[]; let code='UNREGISTERED'
   const transports=createMobilePushTransports({FCM_SERVICE_ACCOUNT_JSON:JSON.stringify(account)},{fetcher:async(url,options)=>{
     calls.push({url,options})
@@ -205,4 +207,221 @@ test('pickup route reaches the configured native sender even without a DingTalk 
   const result=await app.request('/api/social/pickup',{method:'POST',headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify({friendId:'u_friend',taskId:'task_pickup'})})
   assert.equal(result.status,200)
   assert.equal(events.length,1);assert.equal(events[0].kind,'PICKUP_REQUEST');assert.equal(events[0].revision,'1')
+})
+
+test('APNs provider receives pushEnvironment context in deliver and testInstallation, and Live Activity deduplicates updates and cleans up on end', async () => {
+  let at = 1764920000_000
+  const store = createMemoryStore(), atomicStore = atomicFixture(() => at)
+  await store.put('user:u_ios', { id: 'u_ios', dormBuilding: 'guiyuan' })
+  await store.put('tasks:u_ios', [{ id: 't_ios_1', done: false }])
+  const apnsCalls = [], laCalls = []
+  const push = createMobilePush({
+    store,
+    env: { MOBILE_PUSH_ENABLED: 'true' },
+    atomicStore,
+    now: () => at,
+    transports: {
+      apns: async (token, data, ctx) => { apnsCalls.push({ token, data, ctx }); return { ok: true } },
+      apnsLiveActivity: async (token, spec, ctx) => { laCalls.push({ token, spec, ctx }); return { ok: true } },
+    },
+  })
+  assert.deepEqual(push.providers, ['apns'])
+  assert.equal(push.liveActivityEnabled, true)
+
+  const inst = 'installation_ios_alpha01'
+  await push.register('u_ios', inst, 'sess_1')
+  await atomicStore.compareAndSet('mobile:installation:' + inst, null, {
+    userId: 'u_ios', installationId: inst, sessionId: 'sess_1',
+    provider: 'apns', token: 'a'.repeat(64), pushEnvironment: 'sandbox',
+    liveActivityPushToStartToken: 'b'.repeat(64), notificationsEnabled: true,
+  }, { expiresAt: at + 86400000 })
+
+  const notifyRes = await push.notify('u_ios', { nativeKind: 'ANNOUNCEMENT', nativeEventKey: 'ios_env_check', title: '测试', text: '正文' })
+  assert.equal(notifyRes.ok, true)
+  assert.equal(apnsCalls[0].ctx.environment, 'sandbox')
+
+  const testRes = await push.testInstallation('u_ios', inst, 'sess_1', async () => {})
+  assert.equal(testRes.accepted, true)
+  assert.equal(testRes.provider, 'apns')
+  assert.equal(apnsCalls[1].ctx.environment, 'sandbox')
+
+  await push.startLiveActivity('u_ios', {
+    attributes: { taskId: 't_ios_1', machineId: '1F-01', machineName: '桂园 1 号机', kind: 'washer', dormBuilding: 'guiyuan' },
+    contentState: { phase: 'running', startAtEpoch: 1764918000, endAtEpoch: 1764919800, completionConfirmed: false, timingSource: 'upstream', timeOffsetMinutes: 0, updatedAtEpoch: 1764918000 },
+    alert: { title: '洗衣已开始', body: '预计 30 分钟后完成' },
+  })
+  assert.equal(laCalls.length, 1)
+  assert.equal(laCalls[0].token, 'b'.repeat(64))
+  assert.equal(laCalls[0].spec.event, 'start')
+
+  await push.registerLiveActivity('u_ios', 't_ios_1', { installationId: inst, activityToken: 'c'.repeat(64), pushEnvironment: 'sandbox' })
+  const state1 = { phase: 'running', startAtEpoch: 1764918000, endAtEpoch: 1764919920, completionConfirmed: false, timingSource: 'upstream', timeOffsetMinutes: 2, updatedAtEpoch: 1764918060 }
+  await push.updateLiveActivity('u_ios', 't_ios_1', state1)
+  await push.updateLiveActivity('u_ios', 't_ios_1', { ...state1, updatedAtEpoch: 1764918120 })
+  assert.equal(laCalls.filter(c => c.spec.event === 'update').length, 1)
+
+  await push.endLiveActivity('u_ios', 't_ios_1', { ...state1, phase: 'completed', completionConfirmed: true })
+  assert.equal(laCalls.at(-1).spec.event, 'end')
+  const remaining = await atomicStore.get('mobile:live-activity:u_ios:t_ios_1')
+  assert.deepEqual(remaining?.value?.entries || [], [])
+})
+
+test('mobile routes expose platforms.ios config, register APNs installation, and bind/unbind live activity tokens', async () => {
+  const store = createMemoryStore(), atomicStore = atomicFixture()
+  await store.put('user:u_ios_r', { id: 'u_ios_r', dingUnionId: 'u_ios_union', dingUserId: 'ding_ios_r', nick: '果果同学', dormBuilding: 'guiyuan' })
+  await store.put('userByUnionId:u_ios_union', 'u_ios_r')
+  await store.put('tasks:u_ios_r', [{ id: 't_la_1', machineId: '1F-01', startAt: new Date().toISOString(), endAt: new Date(Date.now() + 600000).toISOString(), done: false }])
+  const app = createApp({
+    store,
+    env: {
+      AUTH_SECRET: 'unit-test-secret-long-enough-1234',
+      MOBILE_AUTH_ENABLED: 'true',
+      MOBILE_PUSH_ENABLED: 'true',
+      DINGTALK_MOBILE_CLIENT_ID: 'native-client',
+      DINGTALK_MOBILE_CLIENT_SECRET: 'native-secret-long-enough',
+      DINGTALK_MOBILE_REDIRECT_URI: 'https://weshirt.example.org/auth/ios-callback',
+      APNS_ALLOW_SANDBOX: 'true',
+    },
+    mobile: {
+      atomicStore,
+      identityProvider: { async exchange() { return { unionId: 'u_ios_union' } } },
+      pushTransports: {
+        apns: async () => ({ ok: true }),
+        apnsLiveActivity: async () => ({ ok: true }),
+      },
+    },
+  })
+
+  const cfgRes = await app.request('/api/mobile/config?platform=ios')
+  assert.equal(cfgRes.status, 200)
+  const cfg = await cfgRes.json()
+  assert.equal(cfg.platforms.ios.bundleId, 'com.laoke.weshirt')
+  assert.equal(cfg.platforms.ios.authEnabled, true)
+  assert.deepEqual(cfg.platforms.ios.pushProviders, ['apns'])
+  assert.equal(cfg.platforms.ios.liveActivityEnabled, true)
+
+  const inst = 'installation_ios_route01', state = 'state_ios_route_000001', verifier = 'V'.repeat(64)
+  const ch = await (await app.request('/api/mobile/auth/challenge', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ installationId: inst, state, codeChallenge: await mobileDigest(verifier), platform: 'ios', bundleId: 'com.laoke.weshirt' }),
+  })).json()
+  const session = await (await app.request('/api/mobile/auth/exchange', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ challengeId: ch.challengeId, state, codeVerifier: verifier, authCode: 'code_ios' }),
+  })).json()
+
+  const putInst = await app.request(`/api/mobile/installations/${inst}`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${session.accessToken}` },
+    body: JSON.stringify({
+      provider: 'apns', token: 'a'.repeat(64), notificationsEnabled: true, appVersion: '0.1.0',
+      platform: 'ios', pushEnvironment: 'sandbox', liveActivityPushToStartToken: 'b'.repeat(64),
+    }),
+  })
+  assert.equal(putInst.status, 200)
+  const instBody = await putInst.json()
+  assert.equal(instBody.installation.provider, 'apns')
+  assert.equal(instBody.installation.pushEnvironment, 'sandbox')
+  assert.equal(instBody.installation.liveActivityPushToStartRegistered, true)
+  assert.equal(JSON.stringify(instBody).includes('a'.repeat(64)), false)
+  assert.equal(JSON.stringify(instBody).includes('b'.repeat(64)), false)
+
+  const putLa = await app.request('/api/mobile/live-activities/t_la_1', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${session.accessToken}` },
+    body: JSON.stringify({ installationId: inst, activityToken: 'c'.repeat(64), pushEnvironment: 'sandbox' }),
+  })
+  assert.equal(putLa.status, 200)
+
+  const wrongInst = await app.request('/api/mobile/live-activities/t_la_1', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${session.accessToken}` },
+    body: JSON.stringify({ installationId: 'installation_other_99999', activityToken: 'c'.repeat(64), pushEnvironment: 'sandbox' }),
+  })
+  assert.equal(wrongInst.status, 403)
+
+  const delLa = await app.request(`/api/mobile/live-activities/t_la_1?installationId=${inst}`, {
+    method: 'DELETE',
+    headers: { authorization: `Bearer ${session.accessToken}` },
+  })
+  assert.equal(delLa.status, 200)
+})
+
+test('task register starts live activity, runSync updates it within post-commit budget, and take/delete end it', async () => {
+  const store = createMemoryStore(), atomicStore = atomicFixture()
+  const now = Date.now()
+  await store.put('operations:config', { broadcast: { enabled: false } })
+  await store.put('user:u_la', { id: 'u_la', dingUnionId: 'la_union', dingUserId: 'ding_la', nick: '林同学', dormBuilding: 'guiyuan' })
+  await store.put('userByUnionId:la_union', 'u_la')
+  await store.put('mapping:b1', { mapping: { '1': '1F-01', '2': '1F-02' } })
+  await store.put('machines:b1', {
+    board: {
+      updatedAt: new Date(now).toISOString(),
+      floors: [{
+        code: '1F',
+        machines: [
+          { id: '1F-01', name: '1号机', displayName: '桂园 1 号洗衣机', kind: 'washer', state: 'idle', dormBuilding: 'guiyuan' },
+          { id: '1F-02', name: '2号机', displayName: '桂园 2 号洗衣机', kind: 'washer', state: 'idle', dormBuilding: 'guiyuan' },
+        ],
+      }],
+    },
+  })
+  const laEvents = []
+  const env = {
+    AUTH_SECRET: 'unit-test-secret-long-enough-1234',
+    MOBILE_AUTH_ENABLED: 'true',
+    MOBILE_PUSH_ENABLED: 'true',
+    DINGTALK_MOBILE_CLIENT_ID: 'native-client',
+    DINGTALK_MOBILE_CLIENT_SECRET: 'native-secret-long-enough',
+    DINGTALK_MOBILE_REDIRECT_URI: 'https://weshirt.example.org/auth/ios-callback',
+    APNS_ALLOW_SANDBOX: 'true',
+    BUILDING_ID: 'b1',
+  }
+  const pushTransports = {
+    apns: async () => ({ ok: true }),
+    apnsLiveActivity: async (_token, spec) => { laEvents.push(spec); return { ok: true } },
+  }
+  const app = createApp({ store, env, mobile: { atomicStore, pushTransports } })
+  const push = createMobilePush({ store, env, atomicStore, transports: pushTransports })
+  await push.register('u_la', 'inst_other_ios_001', 'sess_other')
+  await atomicStore.compareAndSet('mobile:installation:inst_other_ios_001', null, {
+    userId: 'u_la', installationId: 'inst_other_ios_001', sessionId: 'sess_other',
+    provider: 'apns', token: 'a'.repeat(64), pushEnvironment: 'sandbox',
+    liveActivityPushToStartToken: 'b'.repeat(64), notificationsEnabled: true,
+  }, { expiresAt: now + 86400000 })
+
+  const token = await issueToken('u_la', env.AUTH_SECRET)
+  const regRes = await app.request('/api/tasks', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token },
+    body: JSON.stringify({ machineId: '1F-01', minutes: 20 }),
+  })
+  assert.equal(regRes.status, 200)
+  const { task } = await regRes.json()
+  assert.equal(laEvents.some(e => e.event === 'start' && e.attributes?.taskId === task.id), true)
+
+  await push.registerLiveActivity('u_la', task.id, { installationId: 'inst_other_ios_001', activityToken: 'c'.repeat(64), pushEnvironment: 'sandbox' })
+  await runSync(env, store, {
+    raws: [
+      { id: '1F-01', name: '1号机', state: 'occupied', leftMin: 18, finishAt: new Date(now + 18 * 60000).toISOString() },
+      { id: '1F-02', name: '2号机', state: 'idle' },
+    ],
+    mobileAtomicStore: atomicStore,
+    mobilePushTransports: pushTransports,
+  })
+  assert.equal(laEvents.some(e => e.event === 'update' && e.contentState?.phase === 'running'), true)
+
+  const takeRes = await app.request(`/api/tasks/${task.id}/take`, { method: 'POST', headers: { authorization: 'Bearer ' + token } })
+  assert.equal(takeRes.status, 200)
+  assert.equal(laEvents.filter(e => e.event === 'end').length, 1)
+
+  const reg2 = await (await app.request('/api/tasks', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token },
+    body: JSON.stringify({ machineId: '1F-02', minutes: 25 }),
+  })).json()
+  await push.registerLiveActivity('u_la', reg2.task.id, { installationId: 'inst_other_ios_001', activityToken: 'd'.repeat(64), pushEnvironment: 'sandbox' })
+  const delRes = await app.request(`/api/tasks/${reg2.task.id}`, { method: 'DELETE', headers: { authorization: 'Bearer ' + token } })
+  assert.equal(delRes.status, 200)
+  assert.equal(laEvents.filter(e => e.event === 'end').length, 2)
 })

@@ -1,7 +1,7 @@
 import { createSocialService, SocialError } from '../packages/core/social.js'
 
-export function registerSocialRoutes(app, { store, env, authenticate, notify, getBoard }) {
-  const service = createSocialService({ store, env, notify, getBoard })
+export function registerSocialRoutes(app, { store, env, authenticate, notify, getBoard, onTaskCompleted }) {
+  const service = createSocialService({ store, env, notify, getBoard, onTaskCompleted })
   const handler = (fn, publicRead = false) => async (c) => {
     try {
       const result = publicRead ? null : await authenticate(c)

@@ -40,7 +40,7 @@ function mutate(store, fn) {
   return work
 }
 
-export function createSocialService({ store, env = {}, getBoard, notify = async () => ({ ok: false }) }) {
+export function createSocialService({ store, env = {}, getBoard, notify = async () => ({ ok: false }), onTaskCompleted = async () => {} }) {
   const building = env.BUILDING_ID || 'b1'
   const secret = String(env.AUTH_SECRET || '').trim()
   const read = async (key, fallback = null) => clone(await store.get(key, fallback))
@@ -314,6 +314,9 @@ export function createSocialService({ store, env = {}, getBoard, notify = async 
     })
     // No task-state or social mutation lock is held during network delivery.
     if (changed.changed) {
+      if (action === 'complete') {
+        await Promise.resolve(onTaskCompleted(changed.request.ownerId, changed.request.taskId)).catch(() => {})
+      }
       const title = { accept: '好友已接受代取', reject: '好友这次不方便代取', complete: '好友已确认代取完成' }[action]
       await deliver(changed.request.ownerId, {...card(title, action === 'complete' ? '对应任务已标记已取，请和好友确认衣物交接。' : '打开代取请求可查看最新状态。'),type:'pickup',nativeEventKey:'social:pickup:'+changed.request.id+':'+action})
     }

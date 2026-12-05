@@ -74,3 +74,53 @@ test('Web Push tests only the exact owned subscription and never send DingTalk o
   assert.equal(result.status,200);assert.equal(result.body.provider,'webpush');assert.equal(result.body.accepted,true);assert.equal(calls.length,1);assert.equal(f.sent.length,0)
   assert.equal(calls[0].options.headers['content-encoding'],'aes128gcm');assert.ok(!JSON.stringify(result).includes(subscription.endpoint))
 })
+
+test('APNs installation test forwards pushEnvironment and returns provider apns', async () => {
+  const store = createMemoryStore(), atomicStore = createProcessMachineAtomicStore(), apnsSent = []
+  const env = {
+    AUTH_SECRET: 'test-client-push-secret-long-enough',
+    MOBILE_PUSH_ENABLED: 'true',
+    MOBILE_AUTH_ENABLED: 'true',
+    DINGTALK_MOBILE_CLIENT_ID: 'test-native-client',
+    DINGTALK_MOBILE_CLIENT_SECRET: 'test-native-client-secret',
+    DINGTALK_MOBILE_REDIRECT_URI: 'https://app.example/auth/ios-callback',
+    APNS_ALLOW_SANDBOX: 'true',
+  }
+  const identityProvider = { exchange: async () => ({ unionId: 'union-ios-test' }) }
+  await store.put('user:u_ios_test', { id: 'u_ios_test', nick: '测试同学', dingUnionId: 'union-ios-test', notifyOn: true })
+  await store.put('userByUnionId:union-ios-test', 'u_ios_test')
+  const app = createApp({
+    store,
+    env,
+    mobile: {
+      atomicStore,
+      identityProvider,
+      pushTransports: { apns: async (token, data, ctx) => { apnsSent.push({ token, data, ctx }); return { ok: true } } },
+    },
+  })
+  const inst = 'installation_ios_test001', state = 'state_ios_test_000001', verifier = 'A'.repeat(64)
+  const ch = await (await app.request('/api/mobile/auth/challenge', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ installationId: inst, state, codeChallenge: await mobileDigest(verifier), platform: 'ios', bundleId: 'com.laoke.weshirt' }),
+  })).json()
+  const session = await (await app.request('/api/mobile/auth/exchange', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ challengeId: ch.challengeId, state, codeVerifier: verifier, authCode: 'ios-code' }),
+  })).json()
+  await atomicStore.compareAndSet('mobile:installation:' + inst, null, {
+    userId: 'u_ios_test', installationId: inst, sessionId: session.accessToken.split('.')[1],
+    provider: 'apns', token: 'a'.repeat(64), pushEnvironment: 'sandbox', notificationsEnabled: true, appVersion: '0.1.0',
+  }, { expiresAt: Date.now() + 60000 })
+
+  const res = await app.request('/api/user/test-notify', {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + session.accessToken, 'content-type': 'application/json' },
+    body: JSON.stringify({ channel: 'mobile', installationId: inst }),
+  })
+  assert.equal(res.status, 200)
+  const body = await res.json()
+  assert.equal(body.accepted, true)
+  assert.equal(body.provider, 'apns')
+  assert.equal(apnsSent.length, 1)
+  assert.equal(apnsSent[0].ctx.environment, 'sandbox')
+})

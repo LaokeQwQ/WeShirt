@@ -16,7 +16,7 @@ import {
   warn,
   log,
 } from '../packages/core/util.js'
-import { newUserId, issueToken, verifyRequestUser, verifyAdminSession, timingSafeEqual } from '../packages/core/auth.js'
+import { newUserId, issueToken, verifyRequestUser, verifyRequestMobileAccess, verifyAdminSession, timingSafeEqual } from '../packages/core/auth.js'
 import { pickIndex as pickPoolIndex } from '../packages/core/egress.js'
 import { checkNick } from '../packages/core/nick.js'
 import {
@@ -400,7 +400,7 @@ async function audit(store, ev) {
  */
 // 昵称唯一：默认昵称（钉钉名/随机名）撞了就自动加序号，
 // 手改昵称撞了直接拒绝 —— 群里 @ 人、留言板 @ 都靠昵称区分，重名很坑。
-async function ensureUniqueNick(store, nick, excludeId = '') {
+export async function ensureUniqueNick(store, nick, excludeId = '') {
   const base = String(nick || '').trim().slice(0, 14) || '同学'
   const entries = await store.list('user:').catch(() => [])
   const taken = new Set(
@@ -791,6 +791,26 @@ export function runSync(env, store, opts = {}) {
   return job
 }
 
+function buildLiveActivityState(task, machine, clock, nowMs) {
+  const startMs = Date.parse(task.startAt || task.createdAt || '') || nowMs
+  const endMs = Date.parse(clock.deadline || task.endAt || '') || nowMs
+  const state = machine?.upstreamState || machine?.state
+  let phase = 'running'
+  if (clock.confirmedFinished) phase = 'completed'
+  else if (state === 'faulty' || state === 'abnormal') phase = 'fault'
+  else if (endMs <= nowMs) phase = 'awaiting_confirmation'
+  else if (Number.isFinite(clock.remainingMinutes) && clock.remainingMinutes <= 3) phase = 'finishing'
+  return {
+    phase,
+    startAtEpoch: Math.floor(startMs / 1000),
+    endAtEpoch: Math.floor(endMs / 1000),
+    completionConfirmed: clock.confirmedFinished === true,
+    timingSource: clock.source || 'user_report',
+    timeOffsetMinutes: Number(clock.timeOffsetMinutes) || 0,
+    updatedAtEpoch: Math.floor(nowMs / 1000),
+  }
+}
+
 async function runSyncOnce(env, store, opts = {}) {
   const out = { fetched: 0, events: [], notified: 0, error: null }
   let buildingId = env.BUILDING_ID || 'b1'
@@ -1050,7 +1070,11 @@ async function runSyncOnce(env, store, opts = {}) {
       }
       const userId = key.slice('tasks:'.length)
       if (Array.isArray(savedTasks) && !savedTasks.some(isPending) && retainedTasks(savedTasks).length === savedTasks.length) continue
-      const value = await pruneUserTasks(store, buildingId, userId)
+      const value = await pruneUserTasks(store, buildingId, userId, Date.now(), {
+        onRemoved: ids => nativePush.liveActivityEnabled
+          ? withDeadline(Promise.allSettled(ids.map(id => nativePush.endLiveActivity(userId, id))), remainingPostBudget(), 'post_commit_timeout').catch(() => {})
+          : undefined,
+      })
       if (!value.some(isPending)) continue
       const [registration, user] = await readMany(store, [['occupancy:' + buildingId, {}], [`user:${userId}`, null]])
       // 取衣提醒关闭时不推；旧用户没有这个字段，默认开启
@@ -1064,6 +1088,10 @@ async function runSyncOnce(env, store, opts = {}) {
         const currentMachine = machineById.get(String(t.machineId))
         if (!currentMachine) continue
         const clock = resolveMachineTime(currentMachine,{task:t,now:Date.now(),snapshotAt:board.updatedAt})
+        if (nativePush.liveActivityEnabled && !clock.stale && !isCancelled() && (!postCommitDeadline || remainingPostBudget() > 100)) {
+          const contentState = buildLiveActivityState(t, currentMachine, clock, Date.now())
+          await withDeadline(nativePush.updateLiveActivity(userId, t.id, contentState), remainingPostBudget(), 'post_commit_timeout').catch(() => {})
+        }
         const confirmed = clock.confirmedFinished
         const running = ['occupied','abnormal','busy'].includes(currentMachine.upstreamState || currentMachine.state) && currentMachine.availabilitySource !== 'user_report'
         const left = confirmed ? 0 : clock.remainingMinutes
@@ -1302,7 +1330,19 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
   const moderation = createContentModeration({ env, atomicStore: mobileAtomicStore, ...moderationOptions })
   configureMachineDocuments(store,{env,atomicStore:mobileAtomicStore})
   const adminAccessCodes = createAdminAccessCodes({ atomicStore: mobileAtomicStore, authSecret: env.AUTH_SECRET })
-  const mobileAuth = createMobileAuth({ store, env, atomicStore: mobileAtomicStore, identityProvider: mobile.identityProvider, now: mobile.now })
+  const mobileAuth = createMobileAuth({
+    store,
+    env,
+    atomicStore: mobileAtomicStore,
+    identityProvider: mobile.identityProvider,
+    directoryProvider: mobile.directoryProvider || (async () => {
+      const dingMod = await import('../packages/core/dingtalk.js')
+      return dingMod.createDingTalk(await loadDingTalkRuntime(store, baseEnv))
+    }),
+    nickFromDing,
+    ensureUniqueNick,
+    now: mobile.now,
+  })
   const mobilePush = createMobilePush({store,env,atomicStore:mobileAtomicStore,...(mobile.pushTransports?{transports:mobile.pushTransports}:{})})
   app.use('/api/*', async (c, next) => {
     c.set('mobileAuthService', mobileAuth)
@@ -1453,7 +1493,8 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
     const read = method === 'GET' || method === 'HEAD'
     if (isPickupRequest(c) || isTaskRead(c) || isBoardRead(c) || isOccupancyRead(c) || isCommunityRead(c) || (read && staticRuntimeReads.has(path)) ||
         (method === 'POST' && (nativeAuthWrites.has(path) || webAuthWrites.has(path))) ||
-        ((read || method === 'PUT') && /^\/api\/mobile\/installations\/[^/]+$/.test(path))) return next()
+        ((read || method === 'PUT') && /^\/api\/mobile\/installations\/[^/]+$/.test(path)) ||
+        ((method === 'PUT' || method === 'DELETE') && /^\/api\/mobile\/live-activities\/[^/]+$/.test(path))) return next()
     const site = getSiteConfig(store)
     const [snapshot, runtime] = await Promise.all([site, loadSiteRuntime(store, baseEnv, site)])
     const reqEnv = { ...runtime, SITE_BUILDINGS: snapshot.buildings }
@@ -2321,6 +2362,9 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
         target: task.machineName || task.machineId,
         detail: { taskId: task.id, endAt: task.endAt },
     }))
+    if (receipt.changed && mobilePush.liveActivityEnabled) {
+      await persistAudit(c, mobilePush.endLiveActivity(userId, task.id).catch(() => undefined))
+    }
     return json({ ok: true, task, occupancyReleased: receipt.released })
   })
 
@@ -2492,6 +2536,32 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
         const wake = mobilePush.notify(userId, { nativeKind: 'TASK_REGISTERED', nativeEventKey: `task-registered:${task.id}`, taskId: task.id })
         await persistAudit(c, wake.catch(() => undefined))
       }
+      if (mobilePush.liveActivityEnabled) {
+        const mobileSession = await verifyRequestMobileAccess(c, mobileAuth)
+        const startMs = Date.parse(task.startAt) || Date.now()
+        const endMs = Date.parse(task.endAt) || startMs + mins * 60000
+        const displayName = found?.displayName || task.machineName
+        const startJob = mobilePush.startLiveActivity(userId, {
+          attributes: {
+            taskId: task.id,
+            machineId: String(task.machineId),
+            machineName: displayName,
+            kind: task.kind,
+            dormBuilding: foundDorm || user.dormBuilding || '',
+          },
+          contentState: {
+            phase: 'running',
+            startAtEpoch: Math.floor(startMs / 1000),
+            endAtEpoch: Math.floor(endMs / 1000),
+            completionConfirmed: false,
+            timingSource: task.timingSource === 'upstream' ? 'upstream' : 'user_report',
+            timeOffsetMinutes: 0,
+            updatedAtEpoch: Math.floor(Date.now() / 1000),
+          },
+          alert: { title: '洗衣已开始', body: `${displayName} · 预计 ${mins} 分钟后完成` },
+        }, { excludeInstallationId: mobileSession?.installationId || null })
+        await persistAudit(c, startJob.catch(() => undefined))
+      }
 
       await persistAudit(c, audit(store, {
         type: 'task',
@@ -2551,6 +2621,9 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
       // This order preserves retry evidence and also repairs old orphaned holders.
       if (released) await store.put(occupancyKey, occ)
       if (removed) await store.put(`tasks:${userId}`, next)
+      if (removed && mobilePush.liveActivityEnabled) {
+        await persistAudit(c, mobilePush.endLiveActivity(userId, id).catch(() => undefined))
+      }
       return json({ ok: true, occupancyReleased: released })
     } catch (e) {
       return apiErr('internal', '服务暂时不可用，请稍后重试', 500)
@@ -4230,7 +4303,7 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
     return mod.createDingTalk(env).sendGroup(conversationId,notice)
   }})
   registerAnnouncementRoutes(app,{store,authenticate,checkAdmin:(c)=>checkAdmin(c,env,store)})
-  registerSocialRoutes(app,{store,env,authenticate,getBoard,notify:(uid,notice)=>notifyCommunityUser(env,store,uid,notice,mobilePush)})
+  registerSocialRoutes(app,{store,env,authenticate,getBoard,notify:(uid,notice)=>notifyCommunityUser(env,store,uid,notice,mobilePush),onTaskCompleted:(ownerId,taskId)=>mobilePush.liveActivityEnabled?mobilePush.endLiveActivity(ownerId,taskId):Promise.resolve()})
   registerTelemetryRoutes(app, { store, checkAdmin: (c) => checkAdmin(c, env, store) })
 
   return app

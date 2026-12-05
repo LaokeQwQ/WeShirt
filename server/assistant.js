@@ -12,7 +12,7 @@ import { applyMachineHealth } from '../packages/core/operations.js'
 import { recordRequestFailure } from './request-safety.js'
 import { persistAudit } from './audit-middleware.js'
 import { ASSISTANT_PHOTO_BODY_BYTES, ASSISTANT_PHOTO_PROMPT, normalizeAssistantPhoto } from '../packages/core/assistant-vision.js'
-import { deepSeekSpeechKey, readSpeechWav, transcribeSpeech } from './assistant-speech.js'
+import { deepSeekSpeechKey, readSpeechWav, transcribeSpeech, volcengineSpeechAvailable } from './assistant-speech.js'
 import { assistantRefusalGuard, speechOrChatBlocked } from './assistant-refusal.js'
 
 const STREAM_TIMEOUT_MS = 45000
@@ -329,7 +329,8 @@ export function registerAssistantRoutes(app, { store, env = {}, authenticate, ch
     const [usage, blockedUntil] = await Promise.all([readUsage(user.id,config), refusals.blockedUntil(user.id)])
     const catalog = site.buildings
     const ready = publicAssistantConfig(config).ready
-    return json({ enabled: config.enabled, ready, imageInputReady: ready, voiceRecognitionReady: Boolean(deepSeekSpeechKey(config, env)), deepThinkingAvailable: deepSeekAssistant(config), blockedUntil: blockedUntil ? new Date(blockedUntil).toISOString() : null, dormBuilding: normalizeDormBuilding(user.dormBuilding, catalog), buildingName: dormBuildingName(user.dormBuilding, catalog), usage: visibleUsage(usage), limits: { input: ASSISTANT_LIMITS.input, history: ASSISTANT_LIMITS.history, retentionDays: 14,context:128000,minuteHardLimit:30 },skillsEnabled:false,mcpEnabled:true,readonlyTools:READ_ONLY_TOOLS.map(tool => tool.name), memoryEnabled: cleanMemory(memory).enabled })
+    const speechStreamingAvailable = volcengineSpeechAvailable(env)
+    return json({ enabled: config.enabled, ready, imageInputReady: ready, voiceRecognitionReady: speechStreamingAvailable || Boolean(deepSeekSpeechKey(config, env)), speechStreamingAvailable, deepThinkingAvailable: deepSeekAssistant(config), blockedUntil: blockedUntil ? new Date(blockedUntil).toISOString() : null, dormBuilding: normalizeDormBuilding(user.dormBuilding, catalog), buildingName: dormBuildingName(user.dormBuilding, catalog), usage: visibleUsage(usage), limits: { input: ASSISTANT_LIMITS.input, history: ASSISTANT_LIMITS.history, retentionDays: 14,context:128000,minuteHardLimit:30 },skillsEnabled:false,mcpEnabled:true,readonlyTools:READ_ONLY_TOOLS.map(tool => tool.name), memoryEnabled: cleanMemory(memory).enabled })
   }))
   app.post('/api/assistant/transcribe', wrap(async c => {
     const user = await userFor(c)

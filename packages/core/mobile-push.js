@@ -8,6 +8,7 @@ import { machineFaultRecipientAllowed } from './machine-fault-notices.js'
 import { resolveMachineTime } from './machine-time.js'
 import { taskMatchesOccupancy } from './laundry-cycle.js'
 import { buildTakeNotice,hhmm } from './notice.js'
+import { createApnsSender, APNS_TOKEN_RE } from './apns.js'
 
 const enc = new TextEncoder(), DAY = 86400000
 const b64 = bytes => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
@@ -47,7 +48,7 @@ async function jsonFetch(fetcher, url, options) {
   } catch { return { status: 0, body: null } } finally { clearTimeout(timer) }
 }
 
-export function createMobilePushTransports(env = {}, { fetcher = fetch, now = Date.now } = {}) {
+export function createMobilePushTransports(env = {}, { fetcher = fetch, apnsSender, now = Date.now } = {}) {
   let fcm
   try {
     const value = JSON.parse(env.FCM_SERVICE_ACCOUNT_JSON || '{}')
@@ -91,6 +92,11 @@ export function createMobilePushTransports(env = {}, { fetcher = fetch, now = Da
     // for malformed credentials/payloads. Only FCM UNREGISTERED auto-removes.
     return { ok: result.status === 200 && result.body?.ret === 'SUCCESS', gone: false, code: result.status === 429 ? 'rate_limited' : 'provider_rejected' }
   }
+  const apns = apnsSender || createApnsSender(env, { now })
+  if (apns) {
+    transports.apns = (token, data, ctx = {}) => apns.sendAlertOrBackground(token, data, { environment: ctx.environment || 'production' })
+    transports.apnsLiveActivity = (token, spec, ctx = {}) => apns.sendLiveActivity(token, spec, { environment: ctx.environment || 'production' })
+  }
   return transports
 }
 
@@ -109,7 +115,8 @@ export async function mobileNoticeData(notice = {}) {
 /** Durable per-user outbox; provider success is independent from DingTalk. */
 export function createMobilePush({ store, env = {}, atomicStore = createRemoteMobileAtomicStore(env), transports = createMobilePushTransports(env), now = Date.now } = {}) {
   const enabled = env.MOBILE_PUSH_ENABLED === 'true' && atomicReady(atomicStore)
-  const providers = enabled ? Object.keys(transports).filter(value => ['fcm', 'upush'].includes(value)) : []
+  const providers = enabled ? Object.keys(transports).filter(value => ['fcm', 'upush', 'apns'].includes(value)) : []
+  const liveActivityEnabled = enabled && typeof transports.apnsLiveActivity === 'function'
   const expiresAt = () => now() + 90 * DAY
   async function update(key, edit) {
     for (let attempt = 0; attempt < 8; attempt++) {
@@ -244,9 +251,9 @@ export function createMobilePush({ store, env = {}, atomicStore = createRemoteMo
               data={...event.data,title:clean(notice.title,48),body:clean(notice.text,120),finishAt:time.deadline||'',serverConfirmed:confirmed?'true':'false'}
             }
           }
-          try { result = await transports[device.provider](device.token, data) } catch { result = { ok: false, code: 'provider_unavailable' } }
+          try { result = await transports[device.provider](device.token, data, { environment: device.pushEnvironment || 'production', installationId }) } catch { result = { ok: false, code: 'provider_unavailable' } }
           if (result.gone) {
-            const deleted = await atomicStore.compareAndSet('mobile:installation:' + installationId, deviceRow.version, { ...device, notificationsEnabled: false, token: null, provider: null }, { expiresAt: expiresAt() })
+            const deleted = await atomicStore.compareAndSet('mobile:installation:' + installationId, deviceRow.version, { ...device, notificationsEnabled: false, token: null, provider: null, pushEnvironment: null }, { expiresAt: expiresAt() })
             if (deleted) await remove(uid, installationId, device.sessionId)
           }
         }
@@ -261,8 +268,94 @@ export function createMobilePush({ store, env = {}, atomicStore = createRemoteMo
     }
     return { sent }
   }
+  const liveActivityKey = (uid, taskId) => `mobile:live-activity:${uid}:${taskId}`
+  const stateHash = async contentState => {
+    const { updatedAtEpoch: _ignored, ...stable } = contentState || {}
+    return mobileDigest(JSON.stringify(stable))
+  }
+  async function registerLiveActivity(uid, taskId, { installationId, activityToken, pushEnvironment = 'production' }) {
+    if (!atomicReady(atomicStore) || !idOK(uid) || !idOK(taskId) || !idOK(installationId) || !APNS_TOKEN_RE.test(activityToken || '') || !['production', 'sandbox'].includes(pushEnvironment)) fail('bad_param', 400)
+    const key = liveActivityKey(uid, taskId)
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const row = await atomicStore.get(key)
+      const entries = Array.isArray(row?.value?.entries) ? row.value.entries.filter(item => item.installationId !== installationId) : []
+      if (entries.length >= 5) fail('live_activity_limit', 409)
+      entries.push({ installationId, activityToken, pushEnvironment, lastSentHash: null, updatedAt: new Date(now()).toISOString() })
+      if (await atomicStore.compareAndSet(key, row?.version ?? null, { entries }, { expiresAt: now() + DAY })) return { registered: true }
+    }
+    fail('mobile_push_conflict', 409)
+  }
+  async function removeLiveActivity(uid, taskId, installationId) {
+    if (!atomicReady(atomicStore) || !idOK(uid) || !idOK(taskId) || !idOK(installationId)) return
+    const key = liveActivityKey(uid, taskId)
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const row = await atomicStore.get(key)
+      if (!row?.value?.entries?.length) return
+      const entries = row.value.entries.filter(item => item.installationId !== installationId)
+      if (entries.length === row.value.entries.length) return
+      if (await atomicStore.compareAndSet(key, row.version, { entries }, { expiresAt: now() + DAY })) return
+    }
+  }
+  async function startLiveActivity(uid, spec, { excludeInstallationId = null } = {}) {
+    if (!liveActivityEnabled || !await validUser(uid)) return { sent: 0 }
+    const index = (await atomicStore.get(userKey(uid)))?.value
+    const ids = (index?.installations || []).filter(id => id !== excludeInstallationId)
+    let sent = 0
+    for (const id of ids) {
+      const row = await atomicStore.get('mobile:installation:' + id), device = row?.value
+      if (!device || device.userId !== uid || !device.notificationsEnabled || !APNS_TOKEN_RE.test(device.liveActivityPushToStartToken || '')) continue
+      const result = await transports.apnsLiveActivity(device.liveActivityPushToStartToken, { ...spec, event: 'start' }, { environment: device.pushEnvironment || 'production', installationId: id }).catch(() => ({ ok: false }))
+      if (result.ok) sent++
+      else if (result.gone) {
+        await atomicStore.compareAndSet('mobile:installation:' + id, row.version, { ...device, liveActivityPushToStartToken: null }, { expiresAt: expiresAt() }).catch(() => {})
+      }
+    }
+    return { sent }
+  }
+  async function updateLiveActivity(uid, taskId, contentState) {
+    if (!liveActivityEnabled || !idOK(uid) || !idOK(taskId)) return { sent: 0 }
+    const key = liveActivityKey(uid, taskId)
+    const row = await atomicStore.get(key)
+    const entries = row?.value?.entries || []
+    if (!entries.length) return { sent: 0 }
+    const digest = await stateHash(contentState)
+    const updated = new Map(), goneIds = new Set()
+    let sent = 0
+    for (const entry of entries) {
+      if (entry.lastSentHash === digest) continue
+      const result = await transports.apnsLiveActivity(entry.activityToken, { event: 'update', contentState, priority: contentState?.completionConfirmed ? 10 : 5 }, { environment: entry.pushEnvironment || 'production', installationId: entry.installationId }).catch(() => ({ ok: false }))
+      if (result.ok) { sent++; updated.set(entry.installationId, digest) }
+      else if (result.gone) goneIds.add(entry.installationId)
+    }
+    if (updated.size || goneIds.size) {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const latest = await atomicStore.get(key)
+        if (!latest?.value?.entries?.length) break
+        const nextEntries = latest.value.entries
+          .filter(item => !goneIds.has(item.installationId))
+          .map(item => updated.has(item.installationId) ? { ...item, lastSentHash: updated.get(item.installationId), updatedAt: new Date(now()).toISOString() } : item)
+        if (await atomicStore.compareAndSet(key, latest.version, { entries: nextEntries }, { expiresAt: now() + DAY })) break
+      }
+    }
+    return { sent }
+  }
+  async function endLiveActivity(uid, taskId, contentState = { phase: 'completed', completionConfirmed: true, updatedAtEpoch: Math.floor(now() / 1000) }) {
+    if (!liveActivityEnabled || !idOK(uid) || !idOK(taskId)) return { sent: 0 }
+    const key = liveActivityKey(uid, taskId)
+    const row = await atomicStore.get(key)
+    const entries = row?.value?.entries || []
+    if (!entries.length) return { sent: 0 }
+    let sent = 0
+    for (const entry of entries) {
+      const result = await transports.apnsLiveActivity(entry.activityToken, { event: 'end', contentState, dismissalDate: Math.floor(now() / 1000) }, { environment: entry.pushEnvironment || 'production', installationId: entry.installationId }).catch(() => ({ ok: false }))
+      if (result.ok) sent++
+    }
+    await atomicStore.compareAndSet(key, row.version, { entries: [] }, { expiresAt: now() + 60_000 }).catch(() => {})
+    return { sent }
+  }
   return {
-    providers, register, remove,
+    providers, liveActivityEnabled, register, remove,
+    registerLiveActivity, removeLiveActivity, startLiveActivity, updateLiveActivity, endLiveActivity,
     async testInstallation(uid, installationId, sessionId, claim) {
       if (!providers.length) throw new MobileError('mobile_push_unavailable', '原生推送尚未完成配置', 503)
       const key = 'mobile:installation:' + installationId
@@ -276,9 +369,9 @@ export function createMobilePush({ store, env = {}, atomicStore = createRemoteMo
       if (!current || current.version !== row.version || !await validUser(uid)) throw new MobileError('installation_changed', '通知注册已变化，请刷新后重试', 409)
       const data = await mobileNoticeData({ nativeKind: 'ANNOUNCEMENT', nativeEventKey: 'test:' + crypto.randomUUID(), title: 'WeShirt 通知测试', text: '这是一条当前设备的测试通知。收到说明系统通知可用。' })
       let result
-      try { result = await transports[device.provider](device.token, data) } catch { result = { ok: false } }
+      try { result = await transports[device.provider](device.token, data, { environment: device.pushEnvironment || 'production', installationId }) } catch { result = { ok: false } }
       if (result.gone) {
-        if (await atomicStore.compareAndSet(key, row.version, { ...device, notificationsEnabled: false, token: null, provider: null }, { expiresAt: expiresAt() })) await remove(uid, installationId, sessionId)
+        if (await atomicStore.compareAndSet(key, row.version, { ...device, notificationsEnabled: false, token: null, provider: null, pushEnvironment: null }, { expiresAt: expiresAt() })) await remove(uid, installationId, sessionId)
       }
       return { accepted: result.ok === true, provider: device.provider }
     },

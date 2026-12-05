@@ -1,9 +1,14 @@
 import { AssistantError } from '../packages/core/assistant-stream.js'
 import { readStreamBytes } from '../packages/core/stream-bytes.js'
+import { volcengineAsrConfig } from '../packages/core/volcengine-asr-config.js'
 
 const ASR_ENDPOINT = 'https://api.deepseek.com/v1/tools/asr'
 const MAX_WAV_BYTES = 44 + 30 * 16_000 * 2
 const encoder = new TextEncoder()
+
+export function volcengineSpeechAvailable(env = {}) {
+  return volcengineAsrConfig(env).configured
+}
 
 export function deepSeekSpeechKey(config, env) {
   if (!config.enabled) return ''

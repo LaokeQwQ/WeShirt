@@ -1,8 +1,10 @@
 import { createHmac, randomBytes } from 'node:crypto'
+import { EventEmitter } from 'node:events'
 import { isIP } from 'node:net'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { runSync } from '../../server/app.js'
+import { attachAssistantSpeechServer } from '../../server/assistant-speech-relay.js'
 import { attachRelayServer, createStateReader, publicOrigin as relayOrigin } from '../cloudbase-fn/weshirt-channel-gateway/index.mjs'
 import { serveCloudBaseRun } from '../cloudbase-run/service.mjs'
 import { createVpsDatabase, createVpsDatabaseStores, verifyVpsDatabase } from './database.mjs'
@@ -56,12 +58,31 @@ export function startVpsService({ runtime, database, storage, staticRoot, port, 
     __SYNC_DIAGNOSTICS__: () => stop?.getStats?.() || null,
   }
   const service = serveCloudBaseRun({ env: serviceEnv, staticRoot, storage, refreshOnRequest: false, onError }, { hostname, port })
-  // Give the relay the same API request path as remote clients, with no HTTP
-  // round trip through Caddy or the public domain.
-  const relay = attachRelayServer(service.server, { origins: new Set([origin.origin]) }, {
+  // Route WebSocket upgrades cleanly between `/api/assistant/speech/stream` (Volcengine ASR relay)
+  // and `/channel` (community channel relay) without either handler rejecting the other's path.
+  const channelUpgradeRouter = new EventEmitter()
+  const speechUpgradeRouter = new EventEmitter()
+  const relay = attachRelayServer(channelUpgradeRouter, { origins: new Set([origin.origin]) }, {
     host: origin.host, paths: ['/channel'], maxSessions: wsMaxSessions,
     readState: createStateReader(origin.origin, { fetchImpl: (url, init) => service.fetch(new Request(url, init)) }),
   })
+  const speechRelay = attachAssistantSpeechServer(speechUpgradeRouter, {
+    store: storage.store,
+    atomicStore: storage.atomicStore,
+    env: serviceEnv,
+    allowedOrigins: new Set([origin.origin]),
+    host: origin.host,
+    maxSessions: Math.min(64, wsMaxSessions),
+  })
+  const dispatchUpgrade = (req, socket, head) => {
+    const pathname = String(req.url || '').split('?')[0]
+    if (pathname === '/api/assistant/speech/stream') {
+      speechUpgradeRouter.emit('upgrade', req, socket, head)
+    } else {
+      channelUpgradeRouter.emit('upgrade', req, socket, head)
+    }
+  }
+  service.server.on('upgrade', dispatchUpgrade)
   const startScheduler = () => {
     if (closing || stop) return
     stop = startVpsScheduler({
@@ -81,7 +102,8 @@ export function startVpsService({ runtime, database, storage, staticRoot, port, 
   return {
     server: service.server,
     close() {
-      closing ??= Promise.allSettled([stop?.(), relay.close(), service.close()]).then(async results => {
+      service.server.removeListener('upgrade', dispatchUpgrade)
+      closing ??= Promise.allSettled([stop?.(), speechRelay.close(), relay.close(), service.close()]).then(async results => {
         await service.drain()
         await database.end()
         if (results.some(result => result.status === 'rejected')) throw new Error('vps_shutdown_failed')

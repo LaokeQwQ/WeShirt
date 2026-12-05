@@ -1,0 +1,8 @@
+{
+  "version": "0.1.0",
+  "build": 1,
+  "minOs": "18.0",
+  "testflightUrl": "",
+  "notes": "WeShirt iOS 首个 TestFlight 内测版准备中。",
+  "publishedAt": ""
+}

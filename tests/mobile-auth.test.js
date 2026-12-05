@@ -370,3 +370,155 @@ test('CloudBase adapter performs read/compare/write within one transaction and r
   assert.equal(await store.compareAndSet('mobile:session:test', null, { safe: 4 }, { expiresAt: at + 1000 }), true)
   assert.equal(transactions, 6)
 })
+
+test('iOS challenge accepts bundleId, uses iOS DingTalk fallback or override, and rejects mismatched platform fields', async () => {
+  const f = await setup({
+    overrides: {
+      MOBILE_IOS_BUNDLE_ID: 'com.laoke.weshirt',
+      DINGTALK_IOS_CLIENT_ID: 'ios-client-id',
+      DINGTALK_IOS_CLIENT_SECRET: 'ios-client-secret-at-least-sixteen',
+      DINGTALK_IOS_REDIRECT_URI: 'https://weshirt.example.org/auth/ios-callback',
+    },
+  })
+  const challenge = await f.auth.challenge({
+    installationId: install,
+    state,
+    codeChallenge: await mobileDigest(verifier),
+    platform: 'ios',
+    bundleId: 'com.laoke.weshirt',
+  })
+  assert.equal(challenge.provider.clientId, 'ios-client-id')
+  assert.equal(challenge.provider.bundleId, 'com.laoke.weshirt')
+  assert.equal(challenge.provider.redirectUri, 'https://weshirt.example.org/auth/ios-callback')
+  assert.deepEqual(f.auth.iosConfig(), { bundleId: 'com.laoke.weshirt', authEnabled: true })
+
+  const fallback = await setup()
+  const fallbackChallenge = await fallback.auth.challenge({
+    installationId: install,
+    state,
+    codeChallenge: await mobileDigest(verifier),
+    platform: 'ios',
+    bundleId: 'com.laoke.weshirt',
+  })
+  assert.equal(fallbackChallenge.provider.clientId, env.DINGTALK_MOBILE_CLIENT_ID)
+  assert.equal(fallbackChallenge.provider.redirectUri, env.DINGTALK_MOBILE_REDIRECT_URI)
+
+  await assert.rejects(
+    f.auth.challenge({ installationId: install, state, codeChallenge: await mobileDigest(verifier), platform: 'android', packageName: MOBILE_PACKAGE, bundleId: 'com.laoke.weshirt' }),
+    error => error.status === 400 && error.code === 'bad_param'
+  )
+  await assert.rejects(
+    f.auth.challenge({ installationId: install, state, codeChallenge: await mobileDigest(verifier), platform: 'ios', bundleId: 'com.other.app' }),
+    error => error.status === 400 && error.code === 'bad_param'
+  )
+})
+
+test('first-time native login auto-creates org member under postgres lock, preserves existing user profile, and rejects non-org users', async () => {
+  const store = Object.assign(createMemoryStore(), { kind: 'postgres' })
+  const atomicStore = atomicFixture()
+  const directoryCalls = []
+  await store.put('user:u_existing_phone', {
+    id: 'u_existing_phone',
+    nick: '自定义老昵称',
+    avatar: 'av3',
+    avatarUrl: 'https://img.example.org/custom.png',
+    mobile: '13900009999',
+  })
+  const directoryProvider = async () => ({
+    async getUserIdByUnionId(unionId) {
+      directoryCalls.push(['union', unionId])
+      if (unionId === 'org_union_new') return { ok: true, userId: 'ding_new_001' }
+      if (unionId === 'org_union_existing') return { ok: true, userId: 'ding_exist_002' }
+      return { ok: false, err: 'upstream_error' }
+    },
+    async getUserProfile(userId) {
+      directoryCalls.push(['profile', userId])
+      if (userId === 'ding_exist_002') return { ok: true, mobile: '13900009999', nick: '钉钉覆盖名', avatar: '' }
+      return { ok: true, mobile: '13800001234', nick: '新同学', avatar: '' }
+    },
+  })
+  let exchangeInput = null
+  const identityProvider = {
+    async exchange(authCode, meta) {
+      exchangeInput = { authCode, meta }
+      if (authCode === 'outsider-code') return { unionId: 'outsider_union', nick: '访客', avatarUrl: '', mobile: '' }
+      if (authCode === 'existing-code') return { unionId: 'org_union_existing', nick: '钉钉覆盖名', avatarUrl: 'https://img.example.org/ding.png', mobile: '' }
+      return { unionId: 'org_union_new', nick: '张三', avatarUrl: 'https://img.example.org/avatar.png', mobile: '' }
+    },
+  }
+  const auth = createMobileAuth({
+    store,
+    env: { ...env, MOBILE_AUTO_CREATE_ACCOUNT: 'true' },
+    atomicStore,
+    identityProvider,
+    directoryProvider,
+    nickFromDing: name => name + '同学',
+    ensureUniqueNick: async (_s, nick) => nick,
+  })
+
+  const c1 = await auth.challenge({ installationId: install, state, codeChallenge: await mobileDigest(verifier), platform: 'ios', bundleId: 'com.laoke.weshirt' })
+  await assert.rejects(
+    auth.exchange({ challengeId: c1.challengeId, state, codeVerifier: verifier, authCode: 'outsider-code' }),
+    error => error.status === 403 && error.code === 'account_not_in_org'
+  )
+
+  const c2 = await auth.challenge({ installationId: install, state, codeChallenge: await mobileDigest(verifier), platform: 'ios', bundleId: 'com.laoke.weshirt' })
+  const c3 = await auth.challenge({ installationId: 'installation_beta_1234', state: 'native_state_beta_1234', codeChallenge: await mobileDigest(verifier), platform: 'ios', bundleId: 'com.laoke.weshirt' })
+  const [s2, s3] = await Promise.all([
+    auth.exchange({ challengeId: c2.challengeId, state, codeVerifier: verifier, authCode: 'member-code' }),
+    auth.exchange({ challengeId: c3.challengeId, state: 'native_state_beta_1234', codeVerifier: verifier, authCode: 'member-code' }),
+  ])
+  assert.equal(exchangeInput.meta.platform, 'ios')
+  assert.equal(s2.user.id, s3.user.id)
+  assert.equal(s2.user.nick, '张三同学')
+  const saved = await store.get('user:' + s2.user.id)
+  assert.equal(saved.dingUserId, 'ding_new_001')
+  assert.equal(saved.dingUnionId, 'org_union_new')
+  assert.equal(saved.mobile, '13800001234')
+  assert.equal(saved.nickAuto, true)
+  assert.equal(saved.avatarAuto, true)
+  assert.equal(saved.takeCode, null)
+  assert.equal(await store.get('userByDing:ding_new_001'), s2.user.id)
+  assert.equal(await store.get('userByUnionId:org_union_new'), s2.user.id)
+  assert.ok(directoryCalls.some(([op]) => op === 'union'))
+  assert.ok(directoryCalls.some(([op]) => op === 'profile'))
+
+  const c4 = await auth.challenge({ installationId: install, state, codeChallenge: await mobileDigest(verifier), platform: 'ios', bundleId: 'com.laoke.weshirt' })
+  const existingSession = await auth.exchange({ challengeId: c4.challengeId, state, codeVerifier: verifier, authCode: 'existing-code' })
+  assert.equal(existingSession.user.id, 'u_existing_phone')
+  assert.equal(existingSession.user.nick, '自定义老昵称')
+  assert.equal(existingSession.user.avatarUrl, 'https://img.example.org/custom.png')
+  assert.equal(await store.get('userByUnionId:org_union_existing'), 'u_existing_phone')
+})
+
+test('first-time native login stays 409 account_link_required on non-postgres stores', async () => {
+  const store = createMemoryStore()
+  const atomicStore = atomicFixture()
+  const auth = createMobileAuth({
+    store,
+    env: { ...env, MOBILE_AUTO_CREATE_ACCOUNT: 'true' },
+    atomicStore,
+    identityProvider: { async exchange() { return { unionId: 'kv_new_union', nick: '李四', avatarUrl: '', mobile: '' } } },
+    directoryProvider: async () => ({ async getUserIdByUnionId() { return { ok: true, userId: 'ding_kv_1' } } }),
+  })
+  const c = await auth.challenge({ installationId: install, state, codeChallenge: await mobileDigest(verifier), platform: 'ios', bundleId: 'com.laoke.weshirt' })
+  await assert.rejects(
+    auth.exchange({ challengeId: c.challengeId, state, codeVerifier: verifier, authCode: 'kv-code' }),
+    error => error.status === 409 && error.code === 'account_link_required'
+  )
+})
+
+test('logout clears liveActivityPushToStartToken and pushEnvironment on the device record', async () => {
+  const f = await setup(), session = await f.session()
+  await f.atomicStore.compareAndSet(
+    'mobile:installation:' + install,
+    null,
+    { userId: 'u_native', notificationsEnabled: true, provider: 'apns', token: 'a'.repeat(64), pushEnvironment: 'sandbox', liveActivityPushToStartToken: 'b'.repeat(64) },
+    { expiresAt: Date.now() + 60000 }
+  )
+  await f.auth.logout({ installationId: install, refreshToken: session.refreshToken })
+  const installation = (await f.atomicStore.get('mobile:installation:' + install)).value
+  assert.equal(installation.token, null)
+  assert.equal(installation.liveActivityPushToStartToken, null)
+  assert.equal(installation.pushEnvironment, null)
+})
