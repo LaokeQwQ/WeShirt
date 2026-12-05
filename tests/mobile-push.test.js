@@ -206,3 +206,60 @@ test('pickup route reaches the configured native sender even without a DingTalk 
   assert.equal(result.status,200)
   assert.equal(events.length,1);assert.equal(events[0].kind,'PICKUP_REQUEST');assert.equal(events[0].revision,'1')
 })
+
+test('APNs provider receives pushEnvironment context in deliver and testInstallation, and Live Activity deduplicates updates and cleans up on end', async () => {
+  let at = 1764920000_000
+  const store = createMemoryStore(), atomicStore = atomicFixture(() => at)
+  await store.put('user:u_ios', { id: 'u_ios', dormBuilding: 'guiyuan' })
+  await store.put('tasks:u_ios', [{ id: 't_ios_1', done: false }])
+  const apnsCalls = [], laCalls = []
+  const push = createMobilePush({
+    store,
+    env: { MOBILE_PUSH_ENABLED: 'true' },
+    atomicStore,
+    now: () => at,
+    transports: {
+      apns: async (token, data, ctx) => { apnsCalls.push({ token, data, ctx }); return { ok: true } },
+      apnsLiveActivity: async (token, spec, ctx) => { laCalls.push({ token, spec, ctx }); return { ok: true } },
+    },
+  })
+  assert.deepEqual(push.providers, ['apns'])
+  assert.equal(push.liveActivityEnabled, true)
+
+  const inst = 'installation_ios_alpha01'
+  await push.register('u_ios', inst, 'sess_1')
+  await atomicStore.compareAndSet('mobile:installation:' + inst, null, {
+    userId: 'u_ios', installationId: inst, sessionId: 'sess_1',
+    provider: 'apns', token: 'a'.repeat(64), pushEnvironment: 'sandbox',
+    liveActivityPushToStartToken: 'b'.repeat(64), notificationsEnabled: true,
+  }, { expiresAt: at + 86400000 })
+
+  const notifyRes = await push.notify('u_ios', { nativeKind: 'ANNOUNCEMENT', nativeEventKey: 'ios_env_check', title: '测试', text: '正文' })
+  assert.equal(notifyRes.ok, true)
+  assert.equal(apnsCalls[0].ctx.environment, 'sandbox')
+
+  const testRes = await push.testInstallation('u_ios', inst, 'sess_1', async () => {})
+  assert.equal(testRes.accepted, true)
+  assert.equal(testRes.provider, 'apns')
+  assert.equal(apnsCalls[1].ctx.environment, 'sandbox')
+
+  await push.startLiveActivity('u_ios', {
+    attributes: { taskId: 't_ios_1', machineId: '1F-01', machineName: '桂园 1 号机', kind: 'washer', dormBuilding: 'guiyuan' },
+    contentState: { phase: 'running', startAtEpoch: 1764918000, endAtEpoch: 1764919800, completionConfirmed: false, timingSource: 'upstream', timeOffsetMinutes: 0, updatedAtEpoch: 1764918000 },
+    alert: { title: '洗衣已开始', body: '预计 30 分钟后完成' },
+  })
+  assert.equal(laCalls.length, 1)
+  assert.equal(laCalls[0].token, 'b'.repeat(64))
+  assert.equal(laCalls[0].spec.event, 'start')
+
+  await push.registerLiveActivity('u_ios', 't_ios_1', { installationId: inst, activityToken: 'c'.repeat(64), pushEnvironment: 'sandbox' })
+  const state1 = { phase: 'running', startAtEpoch: 1764918000, endAtEpoch: 1764919920, completionConfirmed: false, timingSource: 'upstream', timeOffsetMinutes: 2, updatedAtEpoch: 1764918060 }
+  await push.updateLiveActivity('u_ios', 't_ios_1', state1)
+  await push.updateLiveActivity('u_ios', 't_ios_1', { ...state1, updatedAtEpoch: 1764918120 })
+  assert.equal(laCalls.filter(c => c.spec.event === 'update').length, 1)
+
+  await push.endLiveActivity('u_ios', 't_ios_1', { ...state1, phase: 'completed', completionConfirmed: true })
+  assert.equal(laCalls.at(-1).spec.event, 'end')
+  const remaining = await atomicStore.get('mobile:live-activity:u_ios:t_ios_1')
+  assert.deepEqual(remaining?.value?.entries || [], [])
+})
