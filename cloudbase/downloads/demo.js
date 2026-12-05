@@ -1,7 +1,9 @@
 const demoContainer = document.querySelector('.demo-player')
 const demoCover = document.querySelector('.demo-poster')
+const demoPlay = document.querySelector('#demo-play')
 const demoRetry = document.querySelector('#demo-retry')
 const demoStatus = document.querySelector('#demo-status')
+let player
 
 function loadDogePlayer() {
   if (typeof window.DogePlayer === 'function') return Promise.resolve(window.DogePlayer)
@@ -27,10 +29,10 @@ function loadDogePlayer() {
 
 async function setupDogePlayer() {
   const wasFocused = document.activeElement === demoRetry
+  demoPlay.hidden = true
   demoRetry.hidden = true
   demoStatus.textContent = ''
 
-  let player
   let readyTimer
   let failed = false
   function retry() {
@@ -38,8 +40,10 @@ async function setupDogePlayer() {
     failed = true
     clearTimeout(readyTimer)
     try { player?.destroy?.() } catch { /* Restore the cover even if SDK cleanup fails. */ }
+    player = null
     demoContainer.replaceChildren()
     demoCover.hidden = false
+    demoPlay.hidden = true
     demoRetry.hidden = false
     demoStatus.textContent = '演示视频暂时无法播放，请稍后重试。'
     if (wasFocused) demoRetry.focus({ preventScroll: true })
@@ -61,7 +65,13 @@ async function setupDogePlayer() {
           if (failed) return
           clearTimeout(readyTimer)
           demoCover.hidden = true
-          if (wasFocused) demoContainer.focus({ preventScroll: true })
+          demoPlay.hidden = false
+          if (wasFocused) demoPlay.focus({ preventScroll: true })
+        },
+        play() {
+          if (failed) return
+          if (document.activeElement === demoPlay) demoContainer.focus({ preventScroll: true })
+          demoPlay.hidden = true
         },
         error: retry,
       },
@@ -71,5 +81,6 @@ async function setupDogePlayer() {
   }
 }
 
+demoPlay.addEventListener('click', () => player?.play())
 demoRetry.addEventListener('click', setupDogePlayer)
 void setupDogePlayer()
