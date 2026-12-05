@@ -205,7 +205,7 @@ test('assistant-speech relay: enforces auth, suspension, config, streaming bridg
 
   // Verify GET /api/assistant/status exposes speechStreamingAvailable
   const app = createApp({ store, env })
-  const statusRes = await app.fetch(new Request('https://weshirt.laoker.cc/api/assistant/status', {
+  const statusRes = await app.fetch(new Request('https://example.test/api/assistant/status', {
     headers: { Authorization: `Bearer ${validToken}` },
   }))
   assert.equal(statusRes.status, 200)
@@ -214,7 +214,7 @@ test('assistant-speech relay: enforces auth, suspension, config, streaming bridg
   assert.equal(statusJson.voiceRecognitionReady, true)
 
   const appNoKey = createApp({ store, env: { AUTH_SECRET: TEST_SECRET } })
-  const statusNoKey = await (await appNoKey.fetch(new Request('https://weshirt.laoker.cc/api/assistant/status', {
+  const statusNoKey = await (await appNoKey.fetch(new Request('https://example.test/api/assistant/status', {
     headers: { Authorization: `Bearer ${validToken}` },
   }))).json()
   assert.equal(statusNoKey.speechStreamingAvailable, false)

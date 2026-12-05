@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { createPrivateKey } from 'node:crypto'
 import {
   apnsCollapseId,
   apnsConfigFromEnv,
@@ -11,8 +12,8 @@ import {
 
 async function makeKeyPair() {
   const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify'])
-  const pkcs8 = Buffer.from(await crypto.subtle.exportKey('pkcs8', pair.privateKey)).toString('base64')
-  const pem = `-----BEGIN PRIVATE KEY-----\n${pkcs8}\n-----END PRIVATE KEY-----`
+  const der = Buffer.from(await crypto.subtle.exportKey('pkcs8', pair.privateKey))
+  const pem = createPrivateKey({ key: der, format: 'der', type: 'pkcs8' }).export({ type: 'pkcs8', format: 'pem' }).toString()
   return { pair, pem }
 }
 

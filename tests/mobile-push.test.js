@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createHash, createPrivateKey } from 'node:crypto'
 import { createMobilePush, createMobilePushTransports, mobileNoticeData, umengMD5 } from '../packages/core/mobile-push.js'
 import { mobileDigest } from '../packages/core/mobile-auth.js'
 import { createMemoryStore } from '../packages/core/store.js'
@@ -16,8 +16,9 @@ function atomicFixture(now = Date.now) {
 }
 test('FCM uses signed service-account OAuth and HTTPv1 data payload, and removes only UNREGISTERED tokens', async () => {
   const pair = await crypto.subtle.generateKey({ name:'RSASSA-PKCS1-v1_5', modulusLength:2048, publicExponent:new Uint8Array([1,0,1]), hash:'SHA-256' },true,['sign','verify'])
-  const privateKey=Buffer.from(await crypto.subtle.exportKey('pkcs8',pair.privateKey)).toString('base64')
-  const account={type:'service_account',project_id:'weshirt-test',client_email:'sender@weshirt-test.iam.gserviceaccount.com',private_key:'-----BEGIN PRIVATE KEY-----\n'+privateKey+'\n-----END PRIVATE KEY-----'}
+  const privateKeyDer=Buffer.from(await crypto.subtle.exportKey('pkcs8',pair.privateKey))
+  const privateKeyPem=createPrivateKey({key:privateKeyDer,format:'der',type:'pkcs8'}).export({type:'pkcs8',format:'pem'}).toString()
+  const account={type:'service_account',project_id:'weshirt-test',client_email:'sender@weshirt-test.iam.gserviceaccount.com',private_key:privateKeyPem}
   const calls=[]; let code='UNREGISTERED'
   const transports=createMobilePushTransports({FCM_SERVICE_ACCOUNT_JSON:JSON.stringify(account)},{fetcher:async(url,options)=>{
     calls.push({url,options})
