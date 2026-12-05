@@ -3,7 +3,7 @@ import { timingSafeEqual } from './auth.js'
 import { readStreamBytes } from './stream-bytes.js'
 
 const keyOK = key => typeof key === 'string' && (
-  /^mobile:(?:challenge|session|limit|installation|installation-index|push-users|admin-access-codes):[A-Za-z0-9_:-]{1,180}$/.test(key) ||
+  /^mobile:(?:challenge|session|limit|installation|installation-index|push-users|admin-access-codes|live-activity|account-lock):[A-Za-z0-9_:-]{1,180}$/.test(key) ||
   /^mobile:moderation(?:-rate)?:[a-f0-9]{64}$/.test(key)
 )
 const error = () => new Error('mobile_store_unavailable')

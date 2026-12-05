@@ -183,3 +183,20 @@ test('temporary admin namespace stores hashes and revokes sessions through real 
   await service.revoke(created.accessCode.id)
   await assert.rejects(service.verifyRequest(c,[]),error=>error.status===401)
 })
+
+test('postgres atomic store accepts live-activity and account-lock keys and postgres site store exposes kind', async () => {
+  const { createCloudBasePostgresSiteStore } = await import('../packages/core/site-store.js')
+  const { assertMobileAtomicKey } = await import('../packages/core/mobile-store.js')
+  assert.doesNotThrow(() => assertMobileAtomicKey('mobile:live-activity:u_alpha:t_task_01'))
+  assert.doesNotThrow(() => assertMobileAtomicKey('mobile:account-lock:' + 'a'.repeat(43)))
+  const store = makeStore()
+  const key = 'mobile:live-activity:u_alpha:t_task_01'
+  assert.equal(await store.compareAndSet(key, null, { entries: [{ installationId: 'inst_ios_12345678' }] }, { expiresAt: expiry() }), true)
+  const saved = await store.get(key)
+  assert.equal(saved?.value?.entries?.[0]?.installationId, 'inst_ios_12345678')
+  const lockKey = 'mobile:account-lock:' + 'b'.repeat(43)
+  assert.equal(await store.compareAndSet(lockKey, null, { owner: 'lock_1' }, { expiresAt: expiry() }), true)
+  assert.equal((await store.get(lockKey))?.value?.owner, 'lock_1')
+  const siteStore = createCloudBasePostgresSiteStore(client)
+  assert.equal(siteStore.kind, 'postgres')
+})
