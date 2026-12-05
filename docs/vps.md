@@ -22,7 +22,7 @@ docker compose exec app node -e "fetch('http://localhost:9000/api/site',{headers
 
 安卓 APK 和 `latest.json` 放在 `WESHIRT_OTA_DIRECTORY`，保留已有版本号与 APK 签名。下载页地址为 `/download/`，更新清单地址为 `/updates/android/latest.json`。上传 APK 后再原子替换清单并核对哈希，避免客户端读到半个发行包。
 
-原生 VPS 部署可将演示视频放在 `/var/lib/weshirt/demo/WeShirt-demo.mp4`，也可用服务端变量 `WESHIRT_DEMO_VIDEO_FILE` 指定文件位置。应用账号需有读权限，文件留在静态目录之外。由同机 Caddy 转发时，应用从回环代理取得访客 IP。下载页点击播放时签发短期、同源且绑定 IP 的 Cookie，媒体支持单段 Range，并限制签发频率、流量及并发。
+下载页通过多吉云点播播放演示视频。播放器随页面初始化，用户点击播放后开始播放。封面随静态站点发布，视频转码和播放域名授权由多吉云控制台管理。
 
 ## 备份和日志
 

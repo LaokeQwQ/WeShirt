@@ -13,6 +13,6 @@ await Promise.all([
 ])
 await Promise.all([
   writeFile(new URL('index.html', output), html.replace(marker, marker + ' data-release-base="/updates/android/"')),
-  ...['style.css', 'icon.svg', 'release.js'].map(file => copyFile(new URL(file, drafts), new URL(file, output))),
+  ...['style.css', 'icon.svg', 'release.js', 'demo.js', 'demo-cover.webp'].map(file => copyFile(new URL(file, drafts), new URL(file, output))),
   copyFile(iosUpdatesSrc, new URL('latest.json', iosUpdatesDir)),
 ])

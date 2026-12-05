@@ -16,13 +16,13 @@ function atomicFixture(now = Date.now) {
     async compareAndSet(key, version, value, { expiresAt }) { const row = records.get(key); const current = row?.expiresAt > now() ? row : null; if ((current?.version ?? null) !== version) return false; records.set(key, { version: crypto.randomUUID(), value: structuredClone(value), expiresAt }); return true },
   }
 }
-async function setup({ overrides = {}, atomic = true, identity = { unionId: 'verified_union' }, now = Date.now } = {}) {
+async function setup({ overrides = {}, atomic = true, identity = { unionId: 'verified_union' }, directoryProvider, now = Date.now } = {}) {
   const store = createMemoryStore(), atomicStore = atomic ? atomicFixture(now) : undefined
   await store.put('user:u_native', { id: 'u_native', dingUnionId: 'verified_union', nick: '固定昵称', dormBuilding: 'guiyuan', dingUserId: 'ding_native' })
   await store.put('userByUnionId:verified_union', 'u_native')
   let exchanges = 0
   const identityProvider = { async exchange() { exchanges++; return identity } }
-  const options = { store, env: { ...env, ...overrides }, atomicStore, identityProvider, now }
+  const options = { store, env: { ...env, ...overrides }, atomicStore, identityProvider, directoryProvider, now }
   const auth = createMobileAuth(options)
   const challenge = async () => auth.challenge({ installationId: install, state, codeChallenge: await mobileDigest(verifier), platform: 'android', packageName: MOBILE_PACKAGE })
   const session = async () => { const row = await challenge(); return auth.exchange({ challengeId: row.challengeId, state, codeVerifier: verifier, authCode: 'new-sdk-code' }) }
@@ -182,7 +182,10 @@ test('expired logout returns a credential error instead of attempting a store wr
   await assert.rejects(f.auth.logout({ installationId: install, refreshToken: session.refreshToken }), error => error.status === 401 && error.code === 'invalid_refresh_token')
 })
 test('unverified union index never merges accounts using nickname or phone', async () => {
-  const f = await setup({ identity: { unionId: 'other_union', nick: '固定昵称', mobile: '12345678901' } })
+  const f = await setup({
+    identity: { unionId: 'other_union', nick: '固定昵称', mobile: '12345678901' },
+    directoryProvider: async () => ({ async getUserIdByUnionId() { return { ok: true, userId: 'different-directory-user' } } }),
+  })
   await f.store.put('userByUnionId:other_union', 'u_native')
   await assert.rejects(f.session(), error => error.code === 'account_link_required' && error.status === 409)
   assert.equal((await f.store.get('user:u_native')).dingUnionId, 'verified_union')
@@ -429,7 +432,9 @@ test('first-time native login auto-creates org member under postgres lock, prese
       directoryCalls.push(['union', unionId])
       if (unionId === 'org_union_new') return { ok: true, userId: 'ding_new_001' }
       if (unionId === 'org_union_existing') return { ok: true, userId: 'ding_exist_002' }
-      return { ok: false, err: 'upstream_error' }
+      if (unionId === 'busy_union') return { ok: false, err: 'directory_busy', status: 503 }
+      if (unionId === 'permission_union') return { ok: false, err: 'directory_rejected', status: 502 }
+      return { ok: false, err: 'member_not_found', status: 403 }
     },
     async getUserProfile(userId) {
       directoryCalls.push(['profile', userId])
@@ -442,6 +447,8 @@ test('first-time native login auto-creates org member under postgres lock, prese
     async exchange(authCode, meta) {
       exchangeInput = { authCode, meta }
       if (authCode === 'outsider-code') return { unionId: 'outsider_union', nick: '访客', avatarUrl: '', mobile: '' }
+      if (authCode === 'directory-busy-code') return { unionId: 'busy_union' }
+      if (authCode === 'directory-permission-code') return { unionId: 'permission_union' }
       if (authCode === 'existing-code') return { unionId: 'org_union_existing', nick: '钉钉覆盖名', avatarUrl: 'https://img.example.org/ding.png', mobile: '' }
       return { unionId: 'org_union_new', nick: '张三', avatarUrl: 'https://img.example.org/avatar.png', mobile: '' }
     },
@@ -461,6 +468,13 @@ test('first-time native login auto-creates org member under postgres lock, prese
     auth.exchange({ challengeId: c1.challengeId, state, codeVerifier: verifier, authCode: 'outsider-code' }),
     error => error.status === 403 && error.code === 'account_not_in_org'
   )
+  for (const [authCode, status] of [['directory-busy-code', 503], ['directory-permission-code', 502]]) {
+    const pending = await auth.challenge({ installationId: install, state, codeChallenge: await mobileDigest(verifier), platform: 'ios', bundleId: 'com.laoke.weshirt' })
+    await assert.rejects(
+      auth.exchange({ challengeId: pending.challengeId, state, codeVerifier: verifier, authCode }),
+      error => error.status === status && error.code === 'mobile_directory_unavailable'
+    )
+  }
 
   const c2 = await auth.challenge({ installationId: install, state, codeChallenge: await mobileDigest(verifier), platform: 'ios', bundleId: 'com.laoke.weshirt' })
   const c3 = await auth.challenge({ installationId: 'installation_beta_1234', state: 'native_state_beta_1234', codeChallenge: await mobileDigest(verifier), platform: 'ios', bundleId: 'com.laoke.weshirt' })

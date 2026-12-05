@@ -151,7 +151,7 @@ function createBackgroundWork(onError) {
 
 export function createCloudBaseRun({
   env = {}, rdb, staticRoot, storageFetch, nextSmokeChunk = signal => delay(200, undefined, { signal }),
-  storage, refreshOnRequest = true, publicMedia,
+  storage, refreshOnRequest = true,
   onError = category => console.warn('[weshirt-run]', category),
 } = {}) {
   const origin = publicOrigin(env.WESHIRT_PUBLIC_ORIGIN)
@@ -177,7 +177,7 @@ export function createCloudBaseRun({
   })
   const assets = staticApp(staticRoot)
   const execution = { waitUntil }
-  async function fetch(request, context) {
+  async function fetch(request) {
     const { method } = request
     const incoming = new URL(request.url)
     const { pathname, search } = incoming
@@ -186,9 +186,6 @@ export function createCloudBaseRun({
     if (!hosts.has(incoming.host.toLowerCase()) || host && !hosts.has(host.toLowerCase())) return safeReply(method, 421, 'invalid_host')
 
     if (staging && !matchesStagingSecret(request, stagingSecret)) return safeReply(method, 401, 'unauthorized')
-    if (!staging && publicMedia && (pathname === '/api/public-demo/play' || pathname.startsWith('/media/demo/'))) {
-      return publicMedia(request, context)
-    }
     if (pathname === '/__staging/sse') {
       if (!staging || search) return safeReply(method, 404, 'not_found')
       return method === 'GET' ? smokeStream(request.signal, nextSmokeChunk) : safeReply(method, 405, 'method_not_allowed')

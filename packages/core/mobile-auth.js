@@ -137,13 +137,12 @@ export function createMobileAuth({ store, env = {}, atomicStore, identityProvide
       const directory = await resolveDirectory()
       const result = await directory.getUserIdByUnionId(identity.unionId)
       const dingUserId = result?.ok && typeof result.userId === 'string' ? result.userId : ''
-      if (dingUserId) {
-        const mapped = await store.get('userByDing:' + dingUserId, null)
-        const candidate = mapped ? await store.get('user:' + mapped, null) : null
-        if (candidate?.id === mapped && candidate.dingUserId === dingUserId && (!candidate.dingUnionId || candidate.dingUnionId === identity.unionId)) user = candidate
-      }
+      if (result?.err === 'member_not_found') fail('account_not_in_org', '此钉钉账号尚未加入组织，请先加入后重新登录', 403)
+      if (!dingUserId) fail('mobile_directory_unavailable', '暂时无法核验钉钉组织身份，请稍后重试', result?.status === 503 ? 503 : 502)
+      const mapped = await store.get('userByDing:' + dingUserId, null)
+      const candidate = mapped ? await store.get('user:' + mapped, null) : null
+      if (candidate?.id === mapped && candidate.dingUserId === dingUserId && (!candidate.dingUnionId || candidate.dingUnionId === identity.unionId)) user = candidate
       if (!user && autoCreateEnabled) {
-        if (!dingUserId) fail('account_not_in_org', '此钉钉账号未加入所属组织，无法登录', 403)
         let mobile = typeof identity.mobile === 'string' ? identity.mobile.trim() : ''
         if (!mobile && typeof directory.getUserProfile === 'function') {
           try {

@@ -20,6 +20,11 @@
 
       <p v-if="err" class="err">{{ err }}</p>
       <p v-if="trace" class="text-dim login-trace">{{ trace }}</p>
+      <div v-if="joinRequired" class="join-guide">
+        <p>请用刚才授权的钉钉账号加入组织。入组织后，返回这里重新登录。</p>
+        <a v-if="joinUrl" class="join-link" :href="joinUrl" target="_blank" rel="noopener noreferrer">打开钉钉组织邀请</a>
+        <span v-else-if="joinLinkUnavailable">请向管理员获取组织邀请。</span>
+      </div>
 
       <div class="tips text-dim">
         <div>· 用的是你手机钉钉里的企业身份，不需要额外注册</div>
@@ -37,7 +42,7 @@
 <script setup>
 import { ref, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
-import { startDingLogin, claimCode } from '../api'
+import { api, startDingLogin, claimCode } from '../api'
 import { useUserStore } from '../stores/user'
 import { safeLoginTarget, canAutoDingLogin } from '../loginFlow'
 
@@ -48,6 +53,9 @@ const userStore = useUserStore()
 const loading = ref(false)
 const err = ref('')
 const trace = ref('')
+const joinRequired = ref(false)
+const joinUrl = ref('')
+const joinLinkUnavailable = ref(false)
 let disposed = false, loginGeneration = 0
 onUnmounted(() => { disposed = true; loginGeneration++ })
 watch(() => route.fullPath, () => { loginGeneration++; loading.value = false })
@@ -63,7 +71,9 @@ const ERR_MSG = {
   module: '钉钉模块未就绪，请联系管理员',
   token: '换取登录凭证失败，请重新点击钉钉登录；仍失败时请提供下方事件编号',
   profile: '读取钉钉资料失败，请重试',
-  no_userid: '换不到你的企业内钉钉 userId，请确认已加入组织并开通讯录权限',
+  account_not_in_org: '当前钉钉账号尚未加入组织',
+  directory_unavailable: '暂时无法核验钉钉组织身份，请稍后重新登录',
+  no_userid: '无法确认钉钉组织身份，请重新登录',
   error: '登录过程出错，请重试',
 }
 
@@ -106,9 +116,14 @@ onMounted(async () => {
   // 授权失败跳回来：带 e=<flag>
   const e = route.query.e
   if (e) {
-    err.value = ERR_MSG[String(e).split(':')[0]] || '登录失败，请重新点击钉钉登录'
+    const reason = String(e).split(':')[0]
+    err.value = Object.hasOwn(ERR_MSG, reason) ? ERR_MSG[reason] : '登录失败，请重新点击钉钉登录'
     const eventId=route.query.eventId,status=Number(route.query.status)
     if(typeof eventId==='string' && /^(?:evt|client)_[a-f0-9]{24}$/.test(eventId) && typeof route.query.status==='string' && Number.isInteger(status) && (status===0 || status>=100 && status<=599))trace.value=`事件 ${eventId} · 状态码 ${status}`
+    if (reason === 'account_not_in_org' && status === 403) {
+      joinRequired.value = true
+      await loadJoinLink()
+    }
   }
 
   // 已经有登录态就直接进站
@@ -116,11 +131,20 @@ onMounted(async () => {
   else tryAutomaticLogin()
 })
 
+async function loadJoinLink() {
+  const request = loginGeneration
+  const site = await api('/api/site', { auth: false }).catch(() => null)
+  if (disposed || request !== loginGeneration) return
+  joinUrl.value = typeof site?.dingTalkJoinUrl === 'string' ? site.dingTalkJoinUrl : ''
+  joinLinkUnavailable.value = !joinUrl.value
+}
+
 async function login(automatic = false) {
   if (loading.value) return
   const request = ++loginGeneration
   err.value = ''
   trace.value = ''
+  joinRequired.value = false
   loading.value = true
   try {
     if (automatic !== true) {
@@ -198,6 +222,25 @@ h1 {
   text-align: left;
   font-size: 12px;
   line-height: 1.9;
+}
+.join-guide {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid var(--line, #40546d);
+  border-radius: 10px;
+  color: var(--text, #eaf2fb);
+  font-size: 13px;
+  line-height: 1.6;
+  text-align: left;
+}
+.join-guide p { margin: 0 0 8px; }
+.join-link {
+  display: inline-block;
+  padding: 7px 10px;
+  border: 1px solid currentColor;
+  border-radius: 8px;
+  color: var(--primary, #a5d4ff);
+  font-weight: 600;
 }
 .guest {
   margin-top: 18px;

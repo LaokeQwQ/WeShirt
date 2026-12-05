@@ -744,45 +744,37 @@ export function createDingTalk(env = {}) {
 
   // unionId → userId（需要通讯录权限）
   async function getUserIdByUnionId(unionId) {
-    if (!unionId) return { ok: false, err: 'missing_unionid' }
-    const token = await getToken()
-    if (!token) return { ok: false, err: 'token' }
-    try {
-      const r = await boundedFetch(
-        `https://oapi.dingtalk.com/topapi/user/getbyunionid?access_token=${encodeURIComponent(token)}`,
-        {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ unionid: unionId }),
-        }
-      )
-      const j = await r.json().catch(() => ({}))
-      if (j.errcode !== 0) return { ok: false, err: 'upstream_error' }
-      return { ok: true, userId: (j.result && j.result.userid) || '' }
-    } catch (e) {
-      return { ok: false, err: safeErrorCategory(e) }
-    }
+    if (!unionId) return { ok: false, err: 'missing_unionid', status: 502 }
+    return lookupDirectoryUser('/topapi/user/getbyunionid', { unionid: unionId })
   }
 
   // 手机号 → userId（备选，需要手机号读权限）
   async function getUserIdByMobile(mobile) {
-    if (!mobile) return { ok: false, err: 'missing_mobile' }
+    if (!mobile) return { ok: false, err: 'missing_mobile', status: 502 }
+    return lookupDirectoryUser('/topapi/v2/user/getbymobile', { mobile })
+  }
+
+  async function lookupDirectoryUser(path, input) {
     const token = await getToken()
-    if (!token) return { ok: false, err: 'token' }
+    if (!token) return { ok: false, err: 'token', status: 503 }
     try {
-      const r = await boundedFetch(
-        `https://oapi.dingtalk.com/topapi/v2/user/getbymobile?access_token=${encodeURIComponent(token)}`,
-        {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ mobile }),
-        }
-      )
-      const j = await r.json().catch(() => ({}))
-      if (j.errcode !== 0) return { ok: false, err: 'upstream_error' }
-      return { ok: true, userId: (j.result && j.result.userid) || '' }
+      const response = await boundedFetch(`https://oapi.dingtalk.com${path}?access_token=${encodeURIComponent(token)}`, {
+        method: 'POST',
+        redirect: 'manual',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(input),
+      })
+      if (!response.ok) return { ok: false, err: 'directory_http', status: response.status === 429 || response.status >= 500 ? 503 : 502 }
+      const data = await response.json().catch(() => null)
+      if ([60121, '60121'].includes(data?.errcode)) return { ok: false, err: 'member_not_found', status: 403 }
+      if ([-1, '-1'].includes(data?.errcode)) return { ok: false, err: 'directory_busy', status: 503 }
+      if (![0, '0'].includes(data?.errcode)) return { ok: false, err: 'directory_rejected', status: 502 }
+      if ([1, '1'].includes(data.result?.contact_type)) return { ok: false, err: 'member_not_found', status: 403 }
+      const userId = data.result?.userid
+      if (typeof userId !== 'string' || !userId.trim()) return { ok: false, err: 'invalid_directory_response', status: 502 }
+      return { ok: true, userId }
     } catch (e) {
-      return { ok: false, err: safeErrorCategory(e) }
+      return { ok: false, err: safeErrorCategory(e), status: 503 }
     }
   }
 

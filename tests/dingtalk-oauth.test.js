@@ -160,6 +160,55 @@ test('a genuine first login creates one persisted account without an execution c
   assert.equal(paths.filter(path=>path==='/v1.0/oauth2/userAccessToken').length,1)
 })
 
+test('organization lookups distinguish a confirmed missing member from unavailable directory data', async t => {
+  let directoryResponse
+  t.mock.method(globalThis, 'fetch', async (input, options) => {
+    const path = new URL(String(input)).pathname
+    if (path === '/gettoken') return Response.json({ errcode: 0, access_token: 'synthetic-directory-token', expires_in: 7200 })
+    assert.equal(path, '/topapi/user/getbyunionid')
+    assert.equal(options.redirect, 'manual')
+    return directoryResponse()
+  })
+  const dt = createDingTalk({ DINGTALK_APP_KEY: 'directory-fixture', DINGTALK_APP_SECRET: 'directory-fixture-secret' })
+  for (const [output, status, error, http] of [
+    [{ errcode: 60121 }, 403, 'member_not_found', 200],
+    [{ errcode: '0', result: { userid: 'fixture-contact', contact_type: '1' } }, 403, 'member_not_found', 200],
+    [{ errcode: -1 }, 503, 'directory_busy', 200],
+    [{ errcode: 60011 }, 502, 'directory_rejected', 200],
+    [{ errcode: 0, result: {} }, 502, 'invalid_directory_response', 200],
+    [{ errcode: 60121 }, 503, 'directory_http', 429],
+    [{ errcode: 60121 }, 503, 'directory_http', 503],
+  ]) {
+    directoryResponse = () => Response.json(output, { status: http })
+    assert.deepEqual(await dt.getUserIdByUnionId('fixture-union'), { ok: false, err: error, status })
+  }
+  directoryResponse = () => Response.json({ errcode: '0', result: { userid: 'fixture-user', contact_type: '0' } })
+  assert.deepEqual(await dt.getUserIdByUnionId('fixture-union'), { ok: true, userId: 'fixture-user' })
+})
+
+test('browser OAuth presents organization guidance for an outsider and a retry for directory downtime', async t => {
+  const store = createMemoryStore(), app = createApp({ store, env })
+  let directoryError = 60121
+  t.mock.method(globalThis, 'fetch', async input => {
+    const path = new URL(String(input)).pathname
+    if (path === '/v1.0/oauth2/userAccessToken') return Response.json({ accessToken: 'fixture-user-token' })
+    if (path === '/v1.0/contact/users/me') return Response.json({ unionId: 'fixture-union', mobile: 'fixture-mobile' })
+    if (path === '/gettoken') return Response.json({ errcode: 0, access_token: 'fixture-app-token' })
+    if (path === '/topapi/user/getbyunionid') return Response.json({ errcode: directoryError })
+    if (path === '/topapi/v2/user/getbymobile') return Response.json({ errcode: 60011 })
+    assert.fail('unexpected endpoint: ' + path)
+  })
+  const outsider = query(await callback(app, await stateTicket(), 'fixture-outsider-code'))
+  assert.equal(outsider.get('e'), 'account_not_in_org')
+  assert.equal(outsider.get('status'), '403')
+  assert.match(outsider.get('eventId'), /^evt_[a-f0-9]{24}$/)
+  directoryError = -1
+  const downtime = query(await callback(app, await stateTicket(), 'fixture-downtime-code'))
+  assert.equal(downtime.get('e'), 'directory_unavailable')
+  assert.equal(downtime.get('status'), '503')
+  assert.equal((await store.list('user:')).length, 0)
+})
+
 test('a consumed state rejects another code; expired/foreign states never contact DingTalk',async(t)=>{
   const {app}=await setup(),counts=mockSuccess(t),state=await stateTicket()
   await callback(app,state)
@@ -230,13 +279,23 @@ test('Login displays only allowlisted callback errors and well-formed event/stat
   async function render(query){
     let mounted
     const storage={getItem(){return null},setItem(){},removeItem(){}}
-    const bindings={ref,onMounted:fn=>mounted=fn,onUnmounted(){},watch(){},useRouter:()=>({replace(){}}),useRoute:()=>({query}),useUserStore:()=>({isLoggedIn:false,ready:true}),safeLoginTarget,canAutoDingLogin,sessionStorage:storage,localStorage:storage,navigator:{userAgent:'DingTalk Android'}}
-    const panel=new Function(...Object.keys(bindings),script+'\nreturn {err,trace}')(...Object.values(bindings))
+    const invite = 'https://h5.dingtalk.com/invite-page/index.html?corpId=dingdemo12345678&inviteCode=SampleInvite123'
+    const api = async (path, options) => {
+      assert.equal(path, '/api/site')
+      assert.equal(options.auth, false)
+      return { dingTalkJoinUrl: invite }
+    }
+    const bindings={ref,onMounted:fn=>mounted=fn,onUnmounted(){},watch(){},useRouter:()=>({replace(){}}),useRoute:()=>({query}),useUserStore:()=>({isLoggedIn:false,ready:true}),safeLoginTarget,canAutoDingLogin,sessionStorage:storage,localStorage:storage,navigator:{userAgent:'DingTalk Android'},api}
+    const panel=new Function(...Object.keys(bindings),script+'\nreturn {err,trace,joinRequired,joinUrl}')(...Object.values(bindings))
     await mounted()
-    return {error:panel.err.value,trace:panel.trace.value}
+    return {error:panel.err.value,trace:panel.trace.value,joinRequired:panel.joinRequired.value,joinUrl:panel.joinUrl.value}
   }
   const result=await render({e:'code_expired',eventId:'evt_'+'a'.repeat(24),status:'400'})
   assert.match(result.error,/授权码已失效/);assert.match(result.trace,/状态码 400/)
   const hostile=await render({e:'secret-value',eventId:'secret-value',status:'200.5'})
   assert.doesNotMatch(hostile.error,/secret-value/);assert.equal(hostile.trace,'')
+  const outsider = await render({e:'account_not_in_org',eventId:'evt_'+'b'.repeat(24),status:'403'})
+  assert.equal(outsider.joinRequired, true)
+  assert.match(outsider.joinUrl, /^https:\/\/h5\.dingtalk\.com\/invite-page\//)
+  assert.equal((await render({e:'directory_unavailable',status:'503'})).joinRequired, false)
 })

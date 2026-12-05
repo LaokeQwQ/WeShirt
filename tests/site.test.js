@@ -9,9 +9,9 @@ import { issueToken } from '../packages/core/auth.js'
 import { registerSiteRoutes, getSiteConfig, loadSiteRuntime, checkSiteAdmin, isSiteAdmin } from '../server/site.js'
 const SECRET = 'site-test-secret-at-least-16'
 
-async function fixture() {
+async function fixture(overrides = {}) {
   const store = createMemoryStore()
-  const env = { AUTH_SECRET: SECRET, DINGTALK_APP_KEY: 'env-key', DINGTALK_APP_SECRET: 'env-secret', HAIER_PAYLOAD: '{"existing":7,"schoolId":"env-school"}' }
+  const env = { AUTH_SECRET: SECRET, DINGTALK_APP_KEY: 'env-key', DINGTALK_APP_SECRET: 'env-secret', HAIER_PAYLOAD: '{"existing":7,"schoolId":"env-school"}', ...overrides }
   await store.put('user:real', { id: 'real', nick: '真实姓名', dingUserId: 'ding-private' })
   await store.put('user:operator', { id: 'operator', nick: '运维员', dingUserId: 'ding-operator' })
   await store.put('user:anonymous', { id: 'anonymous', nick: '匿名' })
@@ -43,6 +43,22 @@ test('公开网站配置不含学校ID/密钥；后台修改品牌与自定义�
   assert.equal(JSON.stringify(publicResult).includes('school-private'), false)
   assert.equal('schoolId' in publicResult, false)
   assert.deepEqual((await getSiteConfig(store)).buildings, body.buildings)
+})
+
+test('the public site publishes only a configured and valid DingTalk organization invitation', async () => {
+  const invite = 'https://h5.dingtalk.com/invite-page/index.html?corpId=dingdemo12345678&inviteCode=SampleInvite123&dtaction=os'
+  for (const candidate of [
+    undefined, '', invite.replace('https:', 'http:'), invite.replace('h5.dingtalk.com', 'h5.dingtalk.com.example.org'),
+    invite.replace('h5.dingtalk.com', 'user@h5.dingtalk.com'), invite.replace('index.html', 'other.html'),
+    invite.replace('h5.dingtalk.com', 'h5.dingtalk.com:8443'),
+    invite.replace('dingdemo12345678', 'invalid-corp'), invite.replace('SampleInvite123', 'bad%2Fcode'),
+    invite + '&inviteCode=second', invite + '#fragment', invite + '&secret=must-not-appear',
+  ]) {
+    const { call } = await fixture({ DINGTALK_ORGANIZATION_JOIN_URL: candidate })
+    assert.equal(Object.hasOwn((await call('/api/site')).data, 'dingTalkJoinUrl'), false)
+  }
+  const { call } = await fixture({ DINGTALK_ORGANIZATION_JOIN_URL: invite })
+  assert.equal((await call('/api/site')).data.dingTalkJoinUrl, invite)
 })
 
 test('配置批量先验证；恶意图标、重复/过多楼栋、非法字段均不能部分落库', async () => {

@@ -16,6 +16,7 @@
 !cloudbase/downloads/*.js
 !cloudbase/downloads/*.css
 !cloudbase/downloads/*.svg
+!cloudbase/downloads/*.webp
 !tools/
 !tools/cloudbase-run/
 !tools/cloudbase-run/service.mjs
