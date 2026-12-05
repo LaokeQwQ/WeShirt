@@ -104,7 +104,7 @@ async function markRead(notice) {
 async function viewNotice(notice) {
   await markRead(notice)
   opened.value = false
-  if (available.value) router.push({ path: '/task', query: { machineId: notice.machineId } })
+  if (available.value) router.push({ path: '/task', query: { machine: notice.machineId } })
 }
 watch(() => [available.value, user.user?.id], () => {
   const uid = user.user?.id || ''

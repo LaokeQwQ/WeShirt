@@ -26,11 +26,10 @@ import { useUserStore } from '../stores/user'
 const path = '/api/assistant/memory'
 const userStore = useUserStore()
 const owner = userStore.user?.id
-const credential = userStore.token
 const memory = ref(null), note = ref(''), loading = ref(false), saving = ref(false), error = ref('')
 let alive = true
 onUnmounted(() => { alive = false })
-const current = () => alive && userStore.ready && userStore.isLoggedIn && owner === userStore.user?.id && credential === userStore.token
+const current = () => alive && userStore.ready && userStore.isLoggedIn && owner === userStore.user?.id
 const habitText = computed(() => memory.value?.habits?.count
   ? `常用时段（北京时间）：${memory.value.habits.commonHours.map(hour => String(hour).padStart(2, '0') + ':00').join('、')}，来自近 14 天的 ${memory.value.habits.count} 次登记。`
   : '登记记录积累后，会显示常用洗衣时段。')

@@ -5,6 +5,7 @@ import { DORM_BUILDINGS, normalizeDormBuilding } from '../packages/core/building
 import { getUserPermissions } from '../packages/core/permissions.js'
 import { applyRegisteredAvailability } from '../packages/core/availability.js'
 import { taskLifecycle } from '../packages/core/task-retention.js'
+import { resolveMachineTime } from '../packages/core/machine-time.js'
 import { verifyRequestMobileAccess } from '../packages/core/auth.js'
 import { recordRequestFailure } from './request-safety.js'
 
@@ -81,10 +82,34 @@ export function registerMobileRoutes(app, { store, env = {}, authenticate, getBo
       const tasksByUser = new Map(await Promise.all(owners.map(async id => [id, await store.get('tasks:' + id, [])])))
       result = { ...result, board: applyRegisteredAvailability(result.board, { occupancy, tasksByUser }) }
     }
+    const now = Date.now()
     const machines = result ? scopedFavoriteMachines(result, user, catalog).map(machine => ({ ...machine, status: machine.state })) : []
+    const fullMachineById = new Map((result?.board?.floors || []).flatMap(floor => floor.machines || []).map(machine => [String(machine.id), machine]))
     const ids = new Set(machines.map(machine => machine.id))
     const rows = allowed('tasks') ? await store.get('tasks:' + user.id, []) : []
-    const tasks = (Array.isArray(rows) ? rows : []).filter(task => !taskLifecycle(task).archived && !task.done && !task.cancelled && !task.cancelledAt && (allowed('board') ? ids.has(String(task.machineId)) : false)).slice(0, 20).map(task => ({ id: task.id, machineId: String(task.machineId), kind: task.kind === 'dryer' ? 'dryer' : 'washer', status: Date.parse(task.endAt) <= Date.now() ? 'pending' : 'waiting', finishAt: task.endAt || null, note: typeof task.note === 'string' ? task.note.slice(0, 200) : '', useDisinfectant: task.useDisinfectant === true, selfCleaned: task.selfCleaned === true }))
-    return { generatedAt: new Date().toISOString(), dormBuilding, tasks, machines, nextRefreshAfterSeconds: 300 }
+    const snapshotAt = result?.board?.updatedAt
+    const tasks = (Array.isArray(rows) ? rows : [])
+      .filter(task => !taskLifecycle(task).archived && !task.done && !task.takenAt && !task.cancelled && !task.cancelledAt && (allowed('board') ? ids.has(String(task.machineId)) : false))
+      .slice(0, 20)
+      .map(task => {
+        const machine = fullMachineById.get(String(task.machineId))
+        const clock = resolveMachineTime(machine, { task, now, snapshotAt })
+        const finishAt = clock.deadline || task.endAt || null
+        const finishMs = finishAt ? Date.parse(finishAt) : NaN
+        const pending = clock.confirmedFinished || (Number.isFinite(finishMs) && finishMs <= now)
+        return {
+          id: task.id,
+          machineId: String(task.machineId),
+          kind: task.kind === 'dryer' ? 'dryer' : 'washer',
+          status: pending ? 'pending' : 'waiting',
+          finishAt,
+          timeSource: clock.source,
+          timeStale: clock.stale,
+          note: typeof task.note === 'string' ? task.note.slice(0, 200) : '',
+          useDisinfectant: task.useDisinfectant === true,
+          selfCleaned: task.selfCleaned === true,
+        }
+      })
+    return { generatedAt: new Date(now).toISOString(), dormBuilding, tasks, machines, nextRefreshAfterSeconds: 300 }
   }))
 }

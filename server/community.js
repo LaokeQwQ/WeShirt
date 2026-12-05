@@ -401,6 +401,31 @@ export function registerCommunityRoutes(app, { store, env = {}, authenticate, ch
     return { ok: true }
   }))
   const wsSecret = () => String(env.COMMUNITY_WS_GATEWAY_SECRET || '')
+  const inProcessWsLeases = new Map()
+  async function withWsLease(uid, mutate) {
+    if (env.__VPS_IN_PROCESS__ === true) {
+      const current = array(inProcessWsLeases.get(uid)).filter((entry) => entry.expiresAt > now())
+      const next = mutate(current)
+      if (next.length) {
+        if (!inProcessWsLeases.has(uid) && inProcessWsLeases.size >= 2048) {
+          for (const [k, entries] of inProcessWsLeases) {
+            if (!entries.some((entry) => entry.expiresAt > now())) inProcessWsLeases.delete(k)
+          }
+          if (inProcessWsLeases.size >= 2048) inProcessWsLeases.delete(inProcessWsLeases.keys().next().value)
+        }
+        inProcessWsLeases.set(uid, next)
+      } else {
+        inProcessWsLeases.delete(uid)
+      }
+      return
+    }
+    await withOperationLock(store, 'community:ws-lease:' + uid, async () => {
+      const key = 'community:ws-lease:' + uid
+      const leases = array(await store.get(key, [])).filter((entry) => entry.expiresAt > now())
+      const next = mutate(leases)
+      await store.put(key, next)
+    })
+  }
   async function wsClaim(c) {
     const token = /^Bearer (\S+)$/.exec(c.req.header('authorization') || '')?.[1]
     const claim = wsSecret().length >= 32 ? await verifyTicket(token, wsSecret()).catch(() => null) : null
@@ -414,37 +439,44 @@ export function registerCommunityRoutes(app, { store, env = {}, authenticate, ch
     requireChannel(requester, channel, ctx)
     let url
     try { url = new URL(env.COMMUNITY_WS_GATEWAY_URL); if (url.protocol !== 'wss:' || url.username || url.password || url.search || url.hash || wsSecret().length < 32) throw new Error() } catch { return { enabled: false, fallbackIntervalMs: 45000 } }
-    const expiresAt = now() + 120000
+    const issuedAt = now()
+    const expiresIn = 120000
+    const expiresAt = issuedAt + expiresIn
     const ticket = await issueTicket({ role: 'community_ws', uid: requester.user.id, channel, exp: expiresAt, nonce: 'rt_' + crypto.randomUUID() }, wsSecret())
-    return { enabled: true, url: url.href, protocol: 'weshirt.channel.v1', ticket, expiresAt }
+    return { enabled: true, url: url.href, protocol: 'weshirt.channel.v1', ticket, expiresAt, expiresIn, serverNow: new Date(issuedAt).toISOString() }
   }))
   app.get('/api/messages/realtime/state', wrap(async (c) => {
     const { claim, connection } = await wsClaim(c)
-    const user = await store.get('user:' + claim.uid, null)
+    const source = communitySnapshot(c, store).store
+    // 合并为单次批量读取，避免中继每 4 秒轮询产生多次串行数据库往返。
+    const [user, site, , , revision, notices] = await Promise.all([
+      source.get('user:' + claim.uid, null),
+      getSiteConfig(source),
+      source.get('meta:siteAdmins', []),
+      source.get('access:user:' + claim.uid, null),
+      source.get(revisionKey(claim.channel), '0'),
+      readCommunityNotices(source, claim.uid),
+    ])
     if (!user || user.disabled || user.blocked) fail('forbidden', '当前账号无法连接频道', 403)
-    const requester = await requesterForUser(user), site = await getSiteConfig(store)
+    const requester = await requesterForUser(user, { site, store: source })
     const codes = new Set(['public', ...site.buildings.filter((building) => building.enabled !== false).map((building) => building.code)])
     if (!codes.has(claim.channel) || !allowed(requester, claim.channel)) fail('forbidden', '频道访问权限已变化', 403)
-    await withOperationLock(store, 'community:ws-lease:' + user.id, async () => {
-      const key = 'community:ws-lease:' + user.id, leases = array(await store.get(key, [])).filter((entry) => entry.expiresAt > now())
+    await withWsLease(user.id, (leases) => {
       const current = leases.find((entry) => entry.connection === connection && entry.nonce === claim.nonce)
       if (current?.closed) fail('unauthorized', '此连接已关闭，请重新连接', 401)
       if ((current && now() - current.lastAt < 3000) || (!current && (leases.filter((entry) => !entry.closed).length >= 2 || leases.length >= 64))) fail('too_many', '连接过多或刷新太快，请稍后重连', 429)
       if (current) current.lastAt = now(); else leases.push({ nonce: claim.nonce, connection, expiresAt: claim.exp, lastAt: now() })
-      await store.put(key, leases)
+      return leases
     })
-    const notices = await readCommunityNotices(store, user.id)
-    return { channel: claim.channel, revision: await store.get(revisionKey(claim.channel), '0'), inboxCount: notices.filter((entry) => !entry.readAt && codes.has(entry.channel) && allowed(requester, entry.channel)).length }
+    return { channel: claim.channel, revision, inboxCount: notices.filter((entry) => !entry.readAt && codes.has(entry.channel) && allowed(requester, entry.channel)).length }
   }))
   app.post('/api/messages/realtime/release', wrap(async (c) => {
     const { claim, connection } = await wsClaim(c)
-    await withOperationLock(store, 'community:ws-lease:' + claim.uid, async () => {
-      const key = 'community:ws-lease:' + claim.uid
-      const leases = array(await store.get(key, [])).filter((entry) => entry.expiresAt > now())
+    await withWsLease(claim.uid, (leases) => {
       const current = leases.find((entry) => entry.nonce === claim.nonce && entry.connection === connection)
       if (current) current.closed = true
       else if (leases.length < 64) leases.push({ nonce: claim.nonce, connection, expiresAt: claim.exp, closed: true })
-      await store.put(key, leases)
+      return leases
     })
     return { ok: true }
   }))
@@ -562,11 +594,11 @@ export function registerCommunityRoutes(app, { store, env = {}, authenticate, ch
 
   app.get('/api/moderation/mutes', wrap(async (c) => {
     await actor(c, false, true)
-    const records = await store.get(MUTES_KEY, {})
+    const source = communitySnapshot(c, store).store
+    const records = await source.get(MUTES_KEY, {})
     const rows = records && typeof records === 'object' && !Array.isArray(records) ? Object.values(records) : []
     const mutes = await Promise.all(rows.filter((entry) => entry && (entry.until === null || Date.parse(entry.until) > now())).slice(-500).map(async (entry) => {
-      const user = await store.get('user:' + entry.userId, null)
-      const identity = await getUserIdentity(store, entry.userId)
+      const [user, identity] = await Promise.all([source.get('user:' + entry.userId, null), getUserIdentity(source, entry.userId)])
       return { userId: entry.userId, nick: maskNick(user?.nick), identity: { role: identity.role, label: identity.label }, reason: entry.reason, at: entry.at, until: entry.until }
     }))
     return { mutes }

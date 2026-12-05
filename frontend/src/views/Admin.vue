@@ -167,12 +167,42 @@
         </div>
       </section>
 
-      <AdminSite /><AdminPermissions /><AdminBuildingGroups /><AdminModeration />
-      <AdminTelemetry />
-      <AdminOperations />
-      <AdminAnnouncements />
-      <AdminAI />
-      <AdminAccessCodes />
+      <details class="admin-panel card" @toggle="setPanel('site', $event)">
+        <summary>网站与住宿楼配置</summary>
+        <AdminSite v-if="openedPanels.site" />
+      </details>
+      <details class="admin-panel card" @toggle="setPanel('permissions', $event)">
+        <summary>管理员权限</summary>
+        <AdminPermissions v-if="openedPanels.permissions" />
+      </details>
+      <details class="admin-panel card" @toggle="setPanel('groups', $event)">
+        <summary>楼栋群通知</summary>
+        <AdminBuildingGroups v-if="openedPanels.groups" />
+      </details>
+      <details class="admin-panel card" @toggle="setPanel('moderation', $event)">
+        <summary>社区审核与禁言</summary>
+        <AdminModeration v-if="openedPanels.moderation" />
+      </details>
+      <details class="admin-panel card" @toggle="setPanel('telemetry', $event)">
+        <summary>访问与性能</summary>
+        <AdminTelemetry v-if="openedPanels.telemetry" />
+      </details>
+      <details class="admin-panel card" @toggle="setPanel('operations', $event)">
+        <summary>定时播报与异常通知</summary>
+        <AdminOperations v-if="openedPanels.operations" />
+      </details>
+      <details class="admin-panel card" @toggle="setPanel('announcements', $event)">
+        <summary>开屏公告</summary>
+        <AdminAnnouncements v-if="openedPanels.announcements" />
+      </details>
+      <details class="admin-panel card" @toggle="setPanel('ai', $event)">
+        <summary>AI 助手配置</summary>
+        <AdminAI v-if="openedPanels.ai" />
+      </details>
+      <details class="admin-panel card" @toggle="setPanel('accessCodes', $event)">
+        <summary>临时管理码</summary>
+        <AdminAccessCodes v-if="openedPanels.accessCodes" />
+      </details>
 
       <section class="block card">
         <header>
@@ -245,7 +275,7 @@
       <section class="card sec">
         <header class="sec-head">
           <h2>同步心跳</h2>
-          <span class="text-dim">CloudBase 每 5 分钟触发</span>
+          <span class="text-dim">服务端定时自动同步</span>
         </header>
         <div class="sec-notify">
           <van-button size="small" :loading="syncUrlLoading" @click="loadSyncUrl">获取手动地址</van-button>
@@ -254,8 +284,7 @@
         </div>
         <div v-if="syncUrl" class="sync-url">{{ syncUrl }}</div>
         <div class="notify-channels text-dim">
-          定时同步由 CloudBase 云函数 <b>weshirt-sync-ping</b> 托管（定时触发器
-          <b>0 */5 * * * * *</b>，每 5 分钟）。上面的地址只是手动排查用，只有「触发同步」权限。
+          定时同步由服务端按配置周期自动执行。上面的地址仅用于手动排查，只有「触发同步」权限。
         </div>
         <div v-if="syncHint" class="notify-result" :class="{ bad: syncHint.bad }">{{ syncHint.text }}</div>
       </section>
@@ -306,7 +335,7 @@
         </div>
 
         <div v-if="editIndex" class="acct-edit">
-          <div class="text-dim">更新 #{{ editIndex }} 的 token（存 KV，立即生效，不用重新部署）</div>
+          <div class="text-dim">更新 #{{ editIndex }} 的 token（保存到服务端，立即生效，无需重启）</div>
           <van-field v-model="editLabel" label="备注" placeholder="可选，比如「我的号」" maxlength="16" />
           <van-field
             v-model="editToken"
@@ -372,7 +401,7 @@
     </div>
 
     <van-popup v-model:show="pickerShow" position="bottom" round>
-      <div class="picker-filters"><h3>{{ pickerSlot }} 号位 · 人工选择设备</h3><input v-model="pickerSearch" placeholder="搜索设备名 / ID" /><select v-model="pickerDorm"><option value="">全部住宿楼</option><option v-for="b in DORM_BUILDINGS" :key="b.code" :value="b.code">{{ b.name }}</option></select><p class="text-dim">已在其他机位使用的设备不可重复绑定。</p></div>
+      <div class="picker-filters"><h3>{{ pickerSlot }} 号位 · 人工选择设备</h3><input v-model="pickerSearch" placeholder="搜索设备名 / ID" /><select v-model="pickerDorm"><option value="">全部住宿楼</option><option v-for="b in pickerBuildings" :key="b.code" :value="b.code">{{ b.name }}</option></select><p class="text-dim">已在其他机位使用的设备不可重复绑定。</p></div>
       <van-picker
         :columns="pickerColumns"
         :model-value="[pickerValue || '']"
@@ -386,24 +415,30 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, computed, defineAsyncComponent, onMounted, onUnmounted } from 'vue'
 import { useRouter, onBeforeRouteLeave } from 'vue-router'
 import { showToast, showConfirmDialog } from 'vant'
 import { api, getAdminSession, setAdminSession, clearAdminSession } from '../api'
 import { useUserStore } from '../stores/user'
+import { useDormStore } from '../stores/dorm'
 import AdminSite from '../components/AdminSite.vue'
 import AdminBuildingGroups from '../components/AdminBuildingGroups.vue'
 import AdminModeration from '../components/AdminModeration.vue'
 import AdminPermissions from '../components/AdminPermissions.vue'
 import AdminTelemetry from '../components/AdminTelemetry.vue'
 import AdminOperations from '../components/AdminOperations.vue'
-import AdminAnnouncements from '../components/AdminAnnouncements.vue'
 import AdminAI from '../components/AdminAI.vue'
 import AdminAccessCodes from '../components/AdminAccessCodes.vue'
 import { DORM_BUILDINGS } from '../../../packages/core/buildings.js'
 
+const AdminAnnouncements = defineAsyncComponent(() => import('../components/AdminAnnouncements.vue'))
+
 const router = useRouter()
 const userStore = useUserStore()
+const dormStore = useDormStore()
+const pickerBuildings = computed(() => dormStore.buildings?.length ? dormStore.buildings : DORM_BUILDINGS)
+const openedPanels = reactive({})
+function setPanel(key, event) { openedPanels[key] = event.currentTarget.open }
 
 const tokenInput = ref('')
 const adminToken = ref('')
@@ -542,18 +577,13 @@ async function saveMapping() {
   }
 }
 
-const bindCode = ref('')
-const codeLeft = ref(0)
-const codeLoading = ref(false)
-let codeTimer = null
-
 const floors = computed(() => (status.value && status.value.board ? status.value.board.floors || [] : []))
 const failCount = computed(() => (status.value && status.value.sync ? status.value.sync.failCount || 0 : 0))
 const syncOk = computed(() => {
   const s = status.value && status.value.sync
   if (!s || !s.lastFetchAt) return false
   if ((s.failCount || 0) > 0) return false
-  const age = Date.now() - new Date(s.lastFetchAt).getTime()
+  const age = nowTick.value - new Date(s.lastFetchAt).getTime()
   return age >= 0 && age < 5 * 60 * 1000
 })
 const dingReady = computed(() => {
@@ -567,11 +597,11 @@ const syncHeadline = computed(() => {
   return syncOk.value ? '数据正常' : '同步卡住了'
 })
 
-function relTime(iso) {
+function relTime(iso, currentMs = nowTick.value) {
   if (!iso) return '—'
   const t = new Date(iso).getTime()
   if (Number.isNaN(t)) return '—'
-  const diff = Date.now() - t
+  const diff = currentMs - t
   if (diff < 0) return '刚刚'
   const min = Math.floor(diff / 60000)
   if (min < 1) return '刚刚'
@@ -586,12 +616,12 @@ function relTime(iso) {
 const lastSyncText = computed(() => {
   const s = status.value && status.value.sync
   if (!s || !s.lastFetchAt) return '—'
-  return relTime(s.lastFetchAt)
+  return relTime(s.lastFetchAt, nowTick.value)
 })
 const boardTimeText = computed(() => {
   const b = status.value && status.value.board
   if (!b || !b.updatedAt) return '—'
-  return relTime(b.updatedAt)
+  return relTime(b.updatedAt, nowTick.value)
 })
 
 function pct(n, total) {
@@ -627,7 +657,7 @@ async function load() {
     mappingLoaded.value = true
   } catch (e) {
     const msg = (e && e.message) || '读取失败'
-    if (/40[13]|后台登录已过期/.test(msg)) {
+    if (e?.status === 401 || e?.status === 403 || /后台登录已过期/.test(msg)) {
       authed.value = false
       status.value = null
       adminToken.value = ''
@@ -676,7 +706,11 @@ async function runSyncNow() {
   syncNowLoading.value = true
   syncHint.value = null
   try {
-    const r = await fetch(syncUrl.value, { method: 'POST' })
+    const r = await fetch(syncUrl.value, {
+      method: 'POST',
+      cache: 'no-store',
+      signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(20000) : undefined,
+    })
     const d = await r.json().catch(() => null)
     if (!r.ok) throw new Error(d?.error?.message || '同步失败（' + r.status + '）')
     syncHint.value = {
@@ -862,7 +896,7 @@ async function useAccount() {
   accountMode.value = true
   gateError.value = ''
   await load()
-  if (authed.value) await loadNotifyState()
+  if (authed.value) await Promise.all([loadNotifyState(), loadAccounts()])
   else { accountMode.value = false; gateError.value ||= '当前账号没有管理权限或登录已过期' }
 }
 
@@ -895,7 +929,7 @@ async function unlock() {
     adminToken.value = ''
     const msg = (e && e.message) || '验证失败'
     // 服务端口令校验失败返回 401（不是 403），两种都判一下
-    gateError.value = /40[13]/.test(msg) ? '口令不对' : msg
+    gateError.value = e?.status === 401 || e?.status === 403 ? '口令不对' : msg
   } finally {
     unlocking.value = false
   }
@@ -908,10 +942,10 @@ function lock() {
   status.value = null
   adminToken.value = ''
   sessionExpAt.value = 0
-  bindCode.value = ''
   mappingLoaded.value = false
   draft.value = {}
   savedMapping.value = {}
+  for (const k of Object.keys(openedPanels)) openedPanels[k] = false
   clearAdminSession()
   showToast('已退出')
 }
@@ -939,35 +973,6 @@ async function triggerSync() {
   } finally {
     syncing.value = false
   }
-}
-
-async function genCode() {
-  codeLoading.value = true
-  try {
-    await userStore.ensureAuth()
-    const data = await api('/api/bindcode', { method: 'POST' })
-    bindCode.value = data.code
-    startCountdown(data.expiresAt)
-  } catch (e) {
-    showToast((e && e.message) || '生成失败')
-  } finally {
-    codeLoading.value = false
-  }
-}
-
-function startCountdown(expiresAt) {
-  if (codeTimer) clearInterval(codeTimer)
-  const tick = () => {
-    const left = Math.max(0, Math.round((new Date(expiresAt).getTime() - Date.now()) / 1000))
-    codeLeft.value = left
-    if (left <= 0) {
-      clearInterval(codeTimer)
-      codeTimer = null
-      bindCode.value = ''
-    }
-  }
-  tick()
-  codeTimer = setInterval(tick, 1000)
 }
 
 function go(path) { router.push({ path, query: selectedDorm.value && ['/admin/users', '/admin/machines'].includes(path) ? { dorm: selectedDorm.value } : {} }) }
@@ -1041,7 +1046,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
-  if (codeTimer) clearInterval(codeTimer)
+  if (smsTimer) clearInterval(smsTimer)
   if (tickTimer) clearInterval(tickTimer)
   if (boardRefreshTimer) clearInterval(boardRefreshTimer)
 })
@@ -1148,6 +1153,12 @@ onBeforeRouteLeave(async () => {
 /* 区块 */
 .block { margin: 12px; padding: 14px 16px 16px; }
 .block header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+.admin-panel { margin: 12px; overflow: hidden; }
+.admin-panel > summary { display: flex; align-items: center; justify-content: space-between; min-height: 48px; padding: 10px 16px; font-size: 14px; font-weight: 600; color: var(--text); cursor: pointer; list-style: none; }
+.admin-panel > summary::-webkit-details-marker { display: none; }
+.admin-panel > summary::after { width: 8px; height: 8px; border-right: 1.5px solid var(--text-dim); border-bottom: 1.5px solid var(--text-dim); content: ''; transform: rotate(45deg) translate(-2px, -2px); }
+.admin-panel[open] > summary::after { transform: rotate(225deg) translate(-2px, -2px); }
+.admin-panel > :deep(.card) { margin: 0; border: 0; border-top: 1px solid var(--border); border-radius: 0; }
 .block h3 { margin: 0; font-size: 14px; font-weight: 600; }
 .block header .text-dim { font-size: 10px; }
 

@@ -19,7 +19,7 @@ import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { showToast } from 'vant'
 import { api } from '../api'
 import { useUserStore } from '../stores/user'
-const props = defineProps({ machine: { type: Object, default: null }, machineId: { type: String, default: '' }, dorm: { type: String, default: '' } })
+const props = defineProps({ machine: { type: Object, default: null }, machineId: { type: String, default: '' }, dorm: { type: String, default: '' }, now: { type: Number, default: null } })
 const emit = defineEmits(['changed'])
 const user = useUserStore()
 const id = computed(() => String(props.machine?.id || props.machine?.machineId || props.machineId || ''))
@@ -34,7 +34,7 @@ const clock = ref(Date.now())
 const mine = computed(() => queue.value.find((q) => q.mine))
 const remaining = computed(() => {
   const time = Date.parse(props.machine?.finishAt || '')
-  if (Number.isFinite(time)) return Math.max(0, Math.ceil((time - clock.value) / 60000))
+  if (Number.isFinite(time)) return Math.max(0, Math.ceil((time - (props.now ?? clock.value)) / 60000))
   return props.machine?.leftMin ?? null
 })
 const machineState = computed(() => ({ idle: '当前空闲', occupied: '当前使用中', faulty: '故障已确认，暂不可预约', unknown: '状态待确认' })[props.machine?.state] || '查看当前机器预约')
@@ -80,13 +80,27 @@ async function cancel() {
 }
 watch(() => [id.value, props.dorm, user.user?.id], () => { generation++; queue.value = []; error.value = ''; load() }, { immediate: true })
 watch(kind, () => { durationMin.value = kind.value === 'dryer' ? 60 : 30 }, { immediate: true })
-function onVisible() { if (document.visibilityState === 'visible') load() }
-onMounted(() => {
+function stopTimers() { clearInterval(poll); clearInterval(ticker); poll = null; ticker = null }
+function startTimers() {
+  stopTimers()
+  if (document.visibilityState !== 'visible') return
   poll = setInterval(() => { if (document.visibilityState === 'visible' && !loading.value && !submitting.value) load() }, 30000)
-  ticker = setInterval(() => { clock.value = Date.now() }, 10000)
+  if (props.now == null) ticker = setInterval(() => { clock.value = Date.now() }, 10000)
+}
+function onVisible() {
+  if (document.visibilityState === 'visible') {
+    clock.value = Date.now()
+    load()
+    startTimers()
+  } else {
+    stopTimers()
+  }
+}
+onMounted(() => {
+  startTimers()
   document.addEventListener('visibilitychange', onVisible)
 })
-onUnmounted(() => { generation++; clearInterval(poll); clearInterval(ticker); document.removeEventListener('visibilitychange', onVisible) })
+onUnmounted(() => { generation++; stopTimers(); document.removeEventListener('visibilitychange', onVisible) })
 </script>
 
 <style scoped>

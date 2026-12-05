@@ -78,3 +78,16 @@ export function boardAgeMinutes(board, now = Date.now()) {
   const updated = Date.parse(board?.updatedAt || '')
   return Number.isFinite(updated) ? Math.max(0, Math.floor((now - updated) / 60000)) : 0
 }
+
+export function formatStaleAge(minutes) {
+  const m = Math.max(0, Math.floor(Number(minutes) || 0))
+  if (m < 60) return `${m} 分钟`
+  if (m < 1440) {
+    const hours = Math.floor(m / 60)
+    const rem = m % 60
+    return rem ? `${hours} 小时 ${rem} 分钟` : `${hours} 小时`
+  }
+  const days = Math.floor(m / 1440)
+  const hours = Math.floor((m % 1440) / 60)
+  return hours ? `${days} 天 ${hours} 小时` : `${days} 天`
+}

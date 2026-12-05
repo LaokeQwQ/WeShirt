@@ -1,7 +1,7 @@
 <template>
   <section class="ai-admin card">
     <header><h3>AI 助手</h3><span class="text-dim">协议、模型与默认提示词</span></header>
-    <p class="text-dim intro">凭据仅保存在服务端。Skills 与当前住宿楼的只读机器查询自动可用。</p>
+    <p class="text-dim intro">凭据仅保存在服务端，助手仅可只读查询当前住宿楼的机器状态与用户的洗衣记录。</p>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <p v-if="loading" class="text-dim">正在读取配置…</p>
     <form v-else-if="loaded" @submit.prevent="save">
@@ -17,7 +17,7 @@
       <label v-if="form.protocol === 'anthropic'">Claude 思考方式<select v-model="form.thinkingMode" :disabled="saving"><option value="auto">自动匹配</option><option value="adaptive">Adaptive</option><option value="budget">Token budget（兼容旧模型）</option></select></label>
       <div class="limits"><label>每人每日提问额度<input v-model.number="form.dailyLimit" type="number" min="1" max="10000" required :disabled="saving" /></label><label>每人每分钟模型请求<input v-model.number="form.minuteLimit" type="number" min="1" max="30" required :disabled="saving" /></label></div>
       <p class="text-dim small">每分钟最多 30 次，工具续问及失败尝试也占用请求额度。上下文最多128k，接近上限自动压缩早期对话；每日按北京时间重置。</p>
-      <fieldset><legend>平台默认提示词</legend><label>当前默认<select v-model="form.activePromptId" :disabled="saving"><option v-for="item in form.promptProfiles" :key="item.id" :value="item.id">{{ item.name }}</option></select></label><template v-if="activePrompt"><label>模板名称<input v-model.trim="activePrompt.name" required maxlength="40" :disabled="saving" /></label><label>模板内容<textarea v-model="activePrompt.text" required maxlength="6000" rows="5" :disabled="saving" /></label></template><div class="actions"><van-button native-type="button" size="small" :disabled="saving || form.promptProfiles.length >= 8" @click="addPrompt">新建模板</van-button><van-button native-type="button" size="small" :disabled="saving || form.promptProfiles.length <= 1" @click="removePrompt">删除此模板</van-button></div><small>用户可以复制默认模板并修改、切换自己的提示词。任何模板都不能扩大工具权限。</small></fieldset>
+      <fieldset><legend>平台默认提示词</legend><label>当前默认<select v-model="form.activePromptId" :disabled="saving"><option v-for="item in form.promptProfiles" :key="item.id" :value="item.id">{{ item.name }}</option></select></label><template v-if="activePrompt"><label>模板名称<input v-model.trim="activePrompt.name" required maxlength="40" :disabled="saving" /></label><label>模板内容<textarea v-model="activePrompt.text" required maxlength="6000" rows="5" :disabled="saving" /></label></template><div class="actions"><van-button native-type="button" size="small" :disabled="saving || form.promptProfiles.length >= 8" @click="addPrompt">新建模板</van-button><van-button native-type="button" size="small" :disabled="saving || form.promptProfiles.length <= 1" @click="removePrompt">删除此模板</van-button></div><small>管理员可维护平台默认提示词模板，切换后立即生效。任何模板都不能扩大工具权限。</small></fieldset>
       <div class="actions"><van-button type="primary" native-type="submit" size="small" :loading="saving" :disabled="discovering">保存配置</van-button><van-button native-type="button" size="small" :disabled="saving || discovering" @click="load">重新读取</van-button><span v-if="saved" class="saved" role="status">已保存</span></div>
     </form>
     <van-button v-else size="small" @click="load">重试</van-button>

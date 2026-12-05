@@ -16,7 +16,7 @@ import {
   warn,
   log,
 } from '../packages/core/util.js'
-import { newUserId, issueToken, verifyRequestUser, verifyAdminSession } from '../packages/core/auth.js'
+import { newUserId, issueToken, verifyRequestUser, verifyAdminSession, timingSafeEqual } from '../packages/core/auth.js'
 import { pickIndex as pickPoolIndex } from '../packages/core/egress.js'
 import { checkNick } from '../packages/core/nick.js'
 import {
@@ -224,7 +224,7 @@ async function checkSuperAdmin(c, env) {
   if (!expect) return false
   const token = c.req.header('x-admin-token') || c.req.query('token')
   if (!token) return false
-  if (token === expect) return true
+  if (timingSafeEqual(token, expect)) return true
   const payload = await verifyAdminSession(token, authSecret(env)).catch(() => null)
   return Boolean(payload && !payload.accessCodeId)
 }
@@ -621,24 +621,48 @@ export async function runSelfCheck(env, store) {
   return { issues, sent }
 }
 
-// 匿名能不能读到状态？只打最轻的一个端点，3 秒超时。
+// 匿名能不能读到状态？只打最轻的一个端点，3 秒超时（覆盖响应体读取）。
 // 用途：token 全过期时判断「要不要叫醒管理员」——能匿名读就不算故障。
 async function probeAnonReadable(env) {
   const base = String(env.HAIER_URL || '').replace(/\/+$/, '')
   const pid = env.HAIER_POSITION_ID
   if (!base || !pid) return false
+  const timeoutMs = Number(env.HAIER_PROBE_TIMEOUT_MS) > 0 ? Number(env.HAIER_PROBE_TIMEOUT_MS) : 3000
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null
+  let timer = null
+  let response = null
   try {
-    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null
-    const timer = ctrl ? setTimeout(() => ctrl.abort(), 3000) : null
-    const r = await fetch(`${base}/position/floorCodeList?positionId=${encodeURIComponent(pid)}`, {
-      signal: ctrl ? ctrl.signal : undefined,
+    let abortReject = null
+    const aborted = new Promise((_, reject) => {
+      abortReject = () => reject(new Error('probe_timeout'))
     })
-    if (timer) clearTimeout(timer)
-    if (!r.ok) return false
-    const j = await r.json().catch(() => null)
+    timer = setTimeout(() => {
+      ctrl?.abort()
+      response?.body?.cancel?.().catch?.(() => {})
+      abortReject?.()
+    }, timeoutMs)
+    timer.unref?.()
+    response = await Promise.race([
+      fetch(`${base}/position/floorCodeList?positionId=${encodeURIComponent(pid)}`, {
+        signal: ctrl ? ctrl.signal : undefined,
+        redirect: 'error',
+        cache: 'no-store',
+      }),
+      aborted,
+    ])
+    if (!response.ok) {
+      await response.body?.cancel?.().catch?.(() => {})
+      return false
+    }
+    const jsonPromise = response.json()
+    jsonPromise.catch(() => {})
+    const j = await Promise.race([jsonPromise, aborted]).catch(() => null)
     return Boolean(j && j.code === 0 && Array.isArray(j.data) && j.data.length)
   } catch {
+    await response?.body?.cancel?.().catch?.(() => {})
     return false
+  } finally {
+    clearTimeout(timer)
   }
 }
 
@@ -647,15 +671,121 @@ async function probeAnonReadable(env) {
 // 返回 { fetched, events, notified }（额外带 error 便于排查）
 // ─────────────────────────────────────────────────────────────
 const syncJobs = new WeakMap()
+const syncRuntimeStates = new WeakMap()
+
+function getSyncRuntimeState(store, buildingId) {
+  return syncRuntimeStates.get(store)?.get(buildingId) || null
+}
+
+function updateSyncRuntimeState(store, buildingId, patch) {
+  let byBuilding = syncRuntimeStates.get(store)
+  if (!byBuilding) syncRuntimeStates.set(store, (byBuilding = new Map()))
+  const prev = byBuilding.get(buildingId) || {}
+  byBuilding.set(buildingId, { ...prev, ...patch })
+}
+
+function resolveEffectiveSyncMeta(store, buildingId, persisted) {
+  const saved = persisted && typeof persisted === 'object' ? persisted : {}
+  const runtime = getSyncRuntimeState(store, buildingId)
+  if (!runtime) return saved
+  const savedAttempt = Number(saved.lastAttemptAt) || 0
+  const runtimeAttempt = Number(runtime.lastAttemptAt) || 0
+  if (runtimeAttempt > savedAttempt && Number(runtime.failCount) > 0) {
+    return {
+      ...saved,
+      lastAttemptAt: runtimeAttempt,
+      failCount: Math.max(Number(saved.failCount) || 0, Number(runtime.failCount) || 1),
+      lastError: runtime.lastError || saved.lastError || null,
+      lastErrorStage: runtime.lastErrorStage || saved.lastErrorStage || 'unknown',
+      lastErrorEventId: runtime.lastErrorEventId || saved.lastErrorEventId || null,
+      lastErrorAt: runtime.lastErrorAt || saved.lastErrorAt || null,
+    }
+  }
+  return saved
+}
+
+function withDeadline(promise, ms, code = 'sync_timeout') {
+  const target = Promise.resolve(promise)
+  if (!Number.isFinite(ms) || ms <= 0) return target
+  let timer
+  target.catch(() => {})
+  return Promise.race([
+    target,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const error = new Error(code)
+        error.code = code
+        reject(error)
+      }, ms)
+      timer.unref?.()
+    }),
+  ]).finally(() => clearTimeout(timer))
+}
 
 // 同一存储/楼栋只运行一次同步；外部回写必须排队，不能被已有抓取吞掉。
+// 增加总超时看门狗：避免单次异常卡死永久占住 syncJobs 阻塞后续同步。
 export function runSync(env, store, opts = {}) {
   let jobs = syncJobs.get(store)
   if (!jobs) syncJobs.set(store, (jobs = new Map()))
   const key = env.BUILDING_ID || 'b1'
   const previous = jobs.get(key)
   if (previous && !Array.isArray(opts.raws)) return previous
-  const job = Promise.resolve(previous).catch(() => null).then(() => runSyncOnce(env, store, opts))
+  const timeoutMs = Number.isFinite(opts.timeoutMs)
+    ? opts.timeoutMs
+    : (Number(env.WESHIRT_SYNC_TIMEOUT_MS) > 0 ? Number(env.WESHIRT_SYNC_TIMEOUT_MS) : 90_000)
+  const job = Promise.resolve(previous).catch(() => null).then(async () => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+    const externalSignal = opts.signal || null
+    const state = { snapshotCommitted: false, stage: 'configuration', timedOut: false }
+    const cancelSync = (reason) => {
+      state.timedOut = true
+      controller?.abort(reason)
+    }
+    const onExternalAbort = () => cancelSync(externalSignal?.reason || new Error('sync_timeout'))
+    if (externalSignal?.aborted) onExternalAbort()
+    else externalSignal?.addEventListener?.('abort', onExternalAbort, { once: true })
+
+    const inner = runSyncOnce(env, store, { ...opts, signal: controller?.signal || externalSignal, __syncState: state })
+    try {
+      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return await inner
+      return await withDeadline(inner, timeoutMs, 'sync_timeout')
+    } catch (error) {
+      if (error?.code !== 'sync_timeout') throw error
+      // 先标记超时并中止内部请求，阻断迟到结算覆盖后续已恢复的快照或同步状态。
+      cancelSync(error)
+      const eventId = 'evt_' + crypto.randomUUID().replace(/-/g, '').slice(0, 24)
+      const nowMs = Date.now()
+      const nowAt = new Date(nowMs).toISOString()
+      if (state.snapshotCommitted) {
+        return {
+          fetched: 0, events: [], notified: 0, error: null,
+          maintenance: { error: 'sync_timeout', stage: state.stage || 'post_commit', eventId },
+        }
+      }
+      const prevRuntime = getSyncRuntimeState(store, key)
+      const prevMeta = (await store.get('meta:sync', null).catch(() => null)) || {}
+      const failCount = Math.max(Number(prevMeta.failCount) || 0, Number(prevRuntime?.failCount) || 0) + 1
+      const cooldownMs = Math.min(120000, 30000 * failCount)
+      const failedMeta = {
+        lastFetchAt: prevMeta.lastFetchAt || prevRuntime?.lastFetchAt || null,
+        lastAttemptAt: nowMs,
+        failCount,
+        lastError: 'sync_timeout',
+        lastErrorStage: state.stage || 'timeout',
+        lastErrorEventId: eventId,
+        lastErrorAt: nowAt,
+        cooldownUntil: nowMs + cooldownMs,
+      }
+      updateSyncRuntimeState(store, key, failedMeta)
+      await store.put('meta:sync', failedMeta).catch(() => {})
+      return {
+        fetched: 0, events: [], notified: 0,
+        error: 'sync_timeout', errorStage: state.stage || 'timeout', eventId,
+      }
+    } finally {
+      externalSignal?.removeEventListener?.('abort', onExternalAbort)
+    }
+  })
   jobs.set(key, job)
   job.finally(() => {
     if (jobs.get(key) === job) jobs.delete(key)
@@ -664,23 +794,32 @@ export function runSync(env, store, opts = {}) {
 }
 
 async function runSyncOnce(env, store, opts = {}) {
-  const nativePush = createMobilePush({store,env,...(opts.mobileAtomicStore?{atomicStore:opts.mobileAtomicStore}:{}) ,...(opts.mobilePushTransports?{transports:opts.mobilePushTransports}:{})})
-  const site = getSiteConfig(store)
-  env = { ...await loadSiteRuntime(store, env, site), SITE_BUILDINGS: (await site).buildings }
-  configureMachineDocuments(store,{env,atomicStore:opts.mobileAtomicStore || createRemoteMobileAtomicStore(env)})
   const out = { fetched: 0, events: [], notified: 0, error: null }
-  const buildingId = env.BUILDING_ID || 'b1'
-  const cloudBoard = env.CLOUDBASE_BOARD_MIRROR === 'true'
-    ? createCloudBoardStore(opts.mobileAtomicStore || createRemoteMobileAtomicStore(env), { partition: buildingId }) : null
-  const buildingName = env.BUILDING_NAME || '1 号楼'
-  // 账号池状态要在 catch 里也能用（失败时给该账号打冷却）
+  let buildingId = env.BUILDING_ID || 'b1'
   let pool = null
   let poolState = null
   let picked = null
   let stage = 'configuration'
   let snapshotCommitted = false
+  const syncState = opts.__syncState
+  const syncSignal = opts.signal || null
+  const isCancelled = () => Boolean(syncState?.timedOut || syncSignal?.aborted)
+  const makeCancelledError = () => Object.assign(new Error('sync_cancelled'), { code: 'sync_cancelled' })
+  const setStage = nextStage => {
+    stage = nextStage
+    if (syncState) syncState.stage = nextStage
+  }
 
   try {
+    setStage('configuration')
+    const site = getSiteConfig(store)
+    env = { ...await loadSiteRuntime(store, env, site), SITE_BUILDINGS: (await site).buildings }
+    buildingId = env.BUILDING_ID || 'b1'
+    const nativePush = createMobilePush({store,env,...(opts.mobileAtomicStore?{atomicStore:opts.mobileAtomicStore}:{}) ,...(opts.mobilePushTransports?{transports:opts.mobilePushTransports}:{})})
+    configureMachineDocuments(store,{env,atomicStore:opts.mobileAtomicStore || createRemoteMobileAtomicStore(env)})
+    const cloudBoard = env.CLOUDBASE_BOARD_MIRROR === 'true'
+      ? createCloudBoardStore(opts.mobileAtomicStore || createRemoteMobileAtomicStore(env), { partition: buildingId }) : null
+    const buildingName = env.BUILDING_NAME || '1 号楼'
     const haierMod = await import('../packages/core/haier.js').catch(() => null)
     const machinesMod = await import('../packages/core/machines.js').catch(() => null)
     if (
@@ -692,7 +831,9 @@ async function runSyncOnce(env, store, opts = {}) {
       typeof machinesMod.diffEvents !== 'function'
     ) {
       out.error = 'peer modules missing: packages/core/haier.js, packages/core/machines.js'
-      await store.put('meta:sync', { lastFetchAt: nowISO(), failCount: 1, lastError: out.error }).catch(() => {})
+      const failedMeta = { lastFetchAt: nowISO(), lastAttemptAt: Date.now(), failCount: 1, lastError: out.error, lastErrorStage: 'configuration', lastErrorAt: nowISO() }
+      updateSyncRuntimeState(store, buildingId, failedMeta)
+      await store.put('meta:sync', failedMeta).catch(() => {})
       return out
     }
 
@@ -720,21 +861,23 @@ async function runSyncOnce(env, store, opts = {}) {
     }
     const clientEnv = picked ? { ...env, HAIER_HEADERS: JSON.stringify(picked.headers) } : env
 
-    stage = 'upstream_fetch'
-    const raws = injected || (await haierMod.createHaierClient(clientEnv).fetchStatus())
-    stage = 'normalize'
+    setStage('upstream_fetch')
+    if (isCancelled()) return out
+    const raws = injected || (await haierMod.createHaierClient(clientEnv, { signal: syncSignal }).fetchStatus({ signal: syncSignal }))
+    if (isCancelled()) return out
+    setStage('normalize')
     const normalized = haierMod.normalizeMachines(raws, haierMod.resolveStateMap(env))
     const cycleEvidence = Object.fromEntries(await Promise.all(normalized.map(async machine => [String(machine.id), await takeMachineCycleEvidence(machine)])))
-    stage = 'mapping'
+    setStage('mapping')
     const savedMapping = await store.get(`mapping:${buildingId}`, null)
     for (const machine of normalized) machine.kind = machineKind(machine, savedMapping?.mapping || {})
     // 未提供结束时间时保留未知，清除旧版本按典型程序生成的估时。
-    stage = 'timing'
+    setStage('timing')
     await estimateFinishAt(store, buildingId, normalized)
     let board = machinesMod.buildBoard(normalized, { buildingId, buildingName })
     for (const m of board.floors.flatMap((f)=>f.machines)) m.dormBuilding=resolveMachineDorm(m,savedMapping?.mapping||{},env.SITE_BUILDINGS)
     board.slotMapping = savedMapping?.mapping || {}
-    stage = 'time_calibration'
+    setStage('time_calibration')
     const previousSnapshot = await store.get(`machines:${buildingId}`,null)
     const previousBoard = previousSnapshot?.board
     const previousMachines = new Map((previousBoard?.floors || []).flatMap(f=>f.machines).map(machine=>[String(machine.id),machine]))
@@ -771,11 +914,14 @@ async function runSyncOnce(env, store, opts = {}) {
       }
     }
     board = await calibrateMachineBoard({store,buildingId,board,previousBoard})
-    stage = 'health'
+    if (isCancelled()) return out
+    setStage('health')
     out.fetched = Array.isArray(raws) ? raws.length : 0
     const operations = await runOperations({store,board,env,reviewRequired:true,atomicStore:opts.mobileAtomicStore || createRemoteMobileAtomicStore(env),beforeNotify:async projected=>{
-      stage = 'snapshot_write'
+      if (isCancelled()) throw makeCancelledError()
+      setStage('snapshot_write')
       await recordLaundryCycleObservations(store, buildingId, projected, previousBoard, cycleEvidence, previousSnapshot?.cycleEvidence)
+      if (isCancelled()) throw makeCancelledError()
       out.events = machinesMod.diffEvents(previousBoard?.floors?.flatMap(f => f.machines) || [], projected.floors.flatMap(f => f.machines)) || []
       const snapshot = { board: projected, rawUpdatedAt: nowISO(), cycleEvidence, earlyIdleAt }
       let mirror
@@ -788,27 +934,35 @@ async function runSyncOnce(env, store, opts = {}) {
           })),
         })) } }).catch(() => ({ status: 'failed' }))
       }
+      if (isCancelled()) throw makeCancelledError()
       await store.put(`machines:${buildingId}`, snapshot)
-      await store.put('meta:sync', {
+      const okMeta = {
         lastFetchAt: projected.updatedAt || nowISO(), lastAttemptAt: Date.now(),
-        failCount: 0, lastError: null, lastErrorStage: null, lastErrorEventId: null, cooldownUntil: 0,
-      })
+        failCount: 0, lastError: null, lastErrorStage: null, lastErrorEventId: null, lastErrorAt: null, cooldownUntil: 0,
+      }
+      await store.put('meta:sync', okMeta)
+      updateSyncRuntimeState(store, buildingId, okMeta)
       snapshotCommitted = true
+      if (syncState) syncState.snapshotCommitted = true
       if (mirror) out.cloudBoardMirror = (await mirror)?.status
-      stage = 'notifications'
+      setStage('notifications')
     },broadcastTargets:()=>resolveBroadcastTargets(store,env),notify:async(alert)=>{const uid=env.ADMIN_DING_USERID||env.DINGTALK_ADMIN_USERID;if(!uid)return {dm:{ok:false,error:'not_configured'}};const mod=await import('../packages/core/dingtalk.js');const r=await mod.createDingTalk(env).sendSingle(uid,{title:alert.title,text:alert.message});return {dm:{ok:!!r?.ok,error:r?.err||null}}},broadcast:async({board:summary,hourKey,target})=>{
       const mod=await import('../packages/core/dingtalk.js'); const dt=mod.createDingTalk(env)
       const notice=buildHourlyGroupNotice(summary,{name:target.name,hourKey})
       return target.via==='webhook' ? dt.broadcastMarkdown(notice.title,notice.markdown) : dt.sendGroup(target.conversationId,notice)
     }})
+    if (isCancelled()) return out
     board=operations.board
     out.operations=operations.broadcast
     const nextMachines = board.floors.flatMap((f) => f.machines)
+    const postCommitBudgetMs = Number.isFinite(opts.postCommitTimeoutMs) ? opts.postCommitTimeoutMs : 30_000
+    const postCommitDeadline = postCommitBudgetMs > 0 ? Date.now() + postCommitBudgetMs : 0
+    const remainingPostBudget = () => postCommitDeadline ? Math.max(1, postCommitDeadline - Date.now()) : 0
     // Refresh the shared snapshot before retrying time-sensitive native events.
-    await nativePush.drain().catch(()=>null)
+    await withDeadline(nativePush.drain(), remainingPostBudget(), 'post_commit_timeout').catch(()=>null)
     // Delivery errors must not turn a successful capture into an upstream failure.
     try {
-      out.faultNotices = await processMachineFaultNotices({store,board,env,
+      out.faultNotices = await withDeadline(processMachineFaultNotices({store,board,env,
         atomicStore:opts.mobileAtomicStore || createRemoteMobileAtomicStore(env),
         notify:(uid,notice)=>notifyCommunityUser(env,store,uid,notice,nativePush),
         broadcastTargets:()=>resolveBroadcastTargets(store,env),
@@ -816,11 +970,11 @@ async function runSyncOnce(env, store, opts = {}) {
           const mod=await import('../packages/core/dingtalk.js'); const dt=mod.createDingTalk(env)
           return target.via==='webhook' ? dt.broadcastMarkdown(notice.title,notice.markdown) : dt.sendGroup(target.conversationId,notice)
         },
-      })
+      }), remainingPostBudget(), 'post_commit_timeout')
     } catch {
       out.faultNotices = {error:'notification_unavailable'}
     }
-    stage = 'maintenance'
+    setStage('maintenance')
     // Housekeeping must never prevent a fresh device snapshot from being saved.
     try {
       const cleanupAt = Number(await store.get('assistant:lastPrune', 0))
@@ -828,7 +982,7 @@ async function runSyncOnce(env, store, opts = {}) {
     } catch (error) {
       out.maintenance = { error: safeErrorCategory(error), stage: 'assistant_cleanup' }
     }
-    stage = 'reminders'
+    setStage('reminders')
 
     // 预约与收藏共用新鲜快照；各自保存去重和投递状态，不影响主同步。
     const catalog = await currentDormCatalog(store, env.SITE_BUILDINGS)
@@ -841,12 +995,12 @@ async function runSyncOnce(env, store, opts = {}) {
       return notifyCommunityUser(env,store,uid,notice,nativePush)
     }
     const reminderBoard = { board: enabledMachineBoard(board, catalog, savedMapping?.mapping || {}), mapping: savedMapping?.mapping || {} }
-    const reminders = await Promise.allSettled([
+    const reminders = await withDeadline(Promise.allSettled([
       processQueueReminders({ store, board, env, notify: notifyUser,atomicStore:opts.mobileAtomicStore || createRemoteMobileAtomicStore(env) }),
       processFavoriteReminders({ store, board: reminderBoard, env, notify: notifyUser }),
       processCommunityNotices({store,env,notify:(uid,notice)=>notifyCommunityUser(env,store,uid,notice,nativePush)}),
       pruneCommunityMedia({store,now:Date.now(),limit:20}),
-    ])
+    ]), remainingPostBudget(), 'post_commit_timeout')
     out.queueReminders = reminders[0].status === 'fulfilled' ? reminders[0].value : { error: 'unavailable' }
     out.favoriteReminders = reminders[1].status === 'fulfilled' ? reminders[1].value : { error: 'unavailable' }
     out.communityNotices = reminders[2].status === 'fulfilled' ? reminders[2].value : { error: 'unavailable' }
@@ -872,7 +1026,7 @@ async function runSyncOnce(env, store, opts = {}) {
 
     // 洗完私信：告诉占用者「洗好了」，他回「已取」就能销账
     try {
-      out.idleNotices = await notifyIdleOccupants(env, store, out.events)
+      out.idleNotices = await withDeadline(notifyIdleOccupants(env, store, out.events), remainingPostBudget(), 'post_commit_timeout')
     } catch (e) {
       warn('洗完私信失败:', safeErrorCategory(e))
       out.idleNotices = 0
@@ -891,6 +1045,11 @@ async function runSyncOnce(env, store, opts = {}) {
     let notified = 0
 
     for (const { key, value: savedTasks } of taskEntries) {
+      if (isCancelled()) return out
+      if (postCommitDeadline && Date.now() >= postCommitDeadline) {
+        out.maintenance = { error: 'post_commit_timeout', stage: 'reminders' }
+        break
+      }
       const userId = key.slice('tasks:'.length)
       if (Array.isArray(savedTasks) && !savedTasks.some(isPending) && retainedTasks(savedTasks).length === savedTasks.length) continue
       const value = await pruneUserTasks(store, buildingId, userId)
@@ -1029,12 +1188,14 @@ async function runSyncOnce(env, store, opts = {}) {
     out.notified = notified
     // 跳闸检测是附加功能：它自己出错不能把整个同步标记成失败
     try {
-      out.dryerAlerts = await detectDryerStuck(env, store, nextMachines)
+      out.dryerAlerts = await withDeadline(detectDryerStuck(env, store, nextMachines), remainingPostBudget(), 'post_commit_timeout')
     } catch (e) {
       warn('烘干机跳闸检测异常:', safeErrorCategory(e))
       out.dryerAlerts = 0
     }
   } catch (e) {
+    // 已被看门狗超时或外部中止的旧同步不得再改写 meta:sync、冷却表或健康状态。
+    if (isCancelled() || e?.code === 'sync_cancelled') return out
     const category = safeErrorCategory(e)
     const eventId = 'evt_' + crypto.randomUUID().replace(/-/g, '').slice(0, 24)
     if (snapshotCommitted) {
@@ -1074,21 +1235,24 @@ async function runSyncOnce(env, store, opts = {}) {
     // 同时记 lastAttemptAt + cooldownUntil：
     // 上游 405 一般是 WAF 限流，失败后如果每个页面请求都立刻重试，
     // 只会让封禁更久（线上就这么把自己锁死过）。冷却期内一律不主动打上游，
-    // 由 CloudBase 每分钟定时器重试，恢复后自动写回。
-    const prevMeta = (await store.get('meta:sync', null)) || {}
-    const failCount = (Number(prevMeta.failCount) || 0) + 1
+    // 由定时任务重试，恢复后自动写回。
+    const prevRuntime = getSyncRuntimeState(store, buildingId)
+    const prevMeta = (await store.get('meta:sync', null).catch(() => null)) || {}
+    const failCount = Math.max(Number(prevMeta.failCount) || 0, Number(prevRuntime?.failCount) || 0) + 1
     const cooldownMs = Math.min(120000, 30000 * failCount) // 30s → 60s → 120s 封顶
-    await store
-      .put('meta:sync', {
-        lastFetchAt: prevMeta.lastFetchAt || null,
-        lastAttemptAt: Date.now(),
-        failCount,
-        lastError: out.error,
-        lastErrorStage: stage,
-        lastErrorEventId: eventId,
-        cooldownUntil: Date.now() + cooldownMs,
-      })
-      .catch(() => {})
+    const nowMs = Date.now()
+    const failedMeta = {
+      lastFetchAt: prevMeta.lastFetchAt || prevRuntime?.lastFetchAt || null,
+      lastAttemptAt: nowMs,
+      failCount,
+      lastError: out.error,
+      lastErrorStage: stage,
+      lastErrorEventId: eventId,
+      lastErrorAt: new Date(nowMs).toISOString(),
+      cooldownUntil: nowMs + cooldownMs,
+    }
+    updateSyncRuntimeState(store, buildingId, failedMeta)
+    await store.put('meta:sync', failedMeta).catch(() => {})
     // 同步失败是「看板变旧」的唯一原因，必须留痕（含具体端点，见 requestJson 的错误文案）
     await audit(store, {
       type: 'sync',
@@ -1096,13 +1260,16 @@ async function runSyncOnce(env, store, opts = {}) {
       level: 'error',
       target: '海乐上游',
       detail: { error: out.error, stage, eventId, failCount, cooldownSec: Math.round(cooldownMs / 1000) },
-    })
+    }).catch(() => {})
     }
   }
+  if (isCancelled()) return out
   // 每次同步顺带自检：系统报错/账号异常/看板空 → 私信管理员。
-  // 放在最后、且包住异常：自检本身出问题不能影响同步结果。
+  // 放在最后、且限制超时并包住异常：自检本身卡死或出错不能阻塞下一轮同步。
   try {
-    out.selfCheck = await runSelfCheck(env, store)
+    setStage('self_check')
+    const selfCheckTimeoutMs = Number.isFinite(opts.selfCheckTimeoutMs) ? opts.selfCheckTimeoutMs : 10_000
+    out.selfCheck = await withDeadline(runSelfCheck(env, store), selfCheckTimeoutMs, 'self_check_timeout')
   } catch (e) {
     warn('自检失败:', safeErrorCategory(e))
   }
@@ -1112,9 +1279,25 @@ async function runSyncOnce(env, store, opts = {}) {
 // ─────────────────────────────────────────────────────────────
 // createApp 工厂
 // ─────────────────────────────────────────────────────────────
-export function createApp({ store, env, mobile = {}, moderation: moderationOptions = {}, readOnly = false, refreshOnRequest = true }) {
+export function createApp({ store, env, mobile = {}, moderation: moderationOptions = {}, readOnly = false, refreshOnRequest = true, getSyncDiagnostics = null }) {
   if (!store) throw new Error('createApp 需要 store')
-  env = env || {}
+  const baseEnv = env || {}
+  const readSyncDiagnostics = typeof getSyncDiagnostics === 'function'
+    ? getSyncDiagnostics
+    : (typeof baseEnv.__SYNC_DIAGNOSTICS__ === 'function' ? baseEnv.__SYNC_DIAGNOSTICS__ : null)
+  let runtimeOverrides = {}
+  const mergedEnv = () => ({ ...baseEnv, ...runtimeOverrides })
+  env = new Proxy({}, {
+    get: (_, prop) => Object.prototype.hasOwnProperty.call(runtimeOverrides, prop) ? runtimeOverrides[prop] : baseEnv[prop],
+    has: (_, prop) => prop in runtimeOverrides || prop in baseEnv,
+    ownKeys: () => Reflect.ownKeys(mergedEnv()),
+    getOwnPropertyDescriptor: (_, prop) => {
+      const current = mergedEnv()
+      return Object.prototype.hasOwnProperty.call(current, prop)
+        ? { value: current[prop], enumerable: true, writable: true, configurable: true }
+        : undefined
+    },
+  })
 
   const app = new Hono()
   const mobileAtomicStore = mobile.atomicStore || createRemoteMobileAtomicStore(env)
@@ -1192,7 +1375,6 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
     return uid?withOperationLock(store,'user-profile:'+uid,next):next()
   })
   const isHighest = async (c) => !c.get('temporaryAdminAccess') && (await checkSuperAdmin(c, env) || (await getUserIdentity(store, await bearerUser(c, env))).role === 'super')
-  const baseEnv={...env}
   // These handlers load the specific runtime settings they need.
   const staticRuntimeReads = new Set(['/api/health', '/api/site', '/api/mobile/config', '/api/auth/me', '/api/user/permissions', '/api/assistant/history', '/api/queue', '/api/dingtalk/login-url', '/api/dingtalk/oauth-callback'])
   const webAuthWrites = new Set(['/api/auth', '/api/auth/claim', '/api/auth/logout'])
@@ -1276,8 +1458,26 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
         ((read || method === 'PUT') && /^\/api\/mobile\/installations\/[^/]+$/.test(path))) return next()
     const site = getSiteConfig(store)
     const [snapshot, runtime] = await Promise.all([site, loadSiteRuntime(store, baseEnv, site)])
-    env = { ...runtime, SITE_BUILDINGS: snapshot.buildings }
+    const reqEnv = { ...runtime, SITE_BUILDINGS: snapshot.buildings }
+    const diff = {}
+    for (const key of Object.keys(reqEnv)) {
+      if (reqEnv[key] !== baseEnv[key]) diff[key] = reqEnv[key]
+    }
+    runtimeOverrides = diff
+    c.set('runtimeEnv', reqEnv)
     await next()
+    if (method === 'PATCH' && path === '/api/admin/site' && c.res?.ok) {
+      const updatedSite = getSiteConfig(store)
+      const [nextSnapshot, nextRuntime] = await Promise.all([updatedSite, loadSiteRuntime(store, baseEnv, updatedSite)]).catch(() => [null, null])
+      if (nextSnapshot && nextRuntime) {
+        const nextEnv = { ...nextRuntime, SITE_BUILDINGS: nextSnapshot.buildings }
+        const nextDiff = {}
+        for (const key of Object.keys(nextEnv)) {
+          if (nextEnv[key] !== baseEnv[key]) nextDiff[key] = nextEnv[key]
+        }
+        runtimeOverrides = nextDiff
+      }
+    }
   })
 
 
@@ -1439,18 +1639,64 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
   })
 
 
-  // 健康检查（公开）
-  app.get('/api/health', (c) => json({ ok: true, mode: env.HAIER_MODE || 'mock' }))
+  // 健康检查（公开，保持 HTTP 200 与顶层 { ok, mode }，仅追加无敏感信息的同步诊断）
+  app.get('/api/health', async () => {
+    const bid = baseEnv.BUILDING_ID || 'b1'
+    const serverNow = nowISO()
+    const nowMs = Date.parse(serverNow)
+    let entry = null
+    let persistedSync = {}
+    let storageFailed = false
+    try {
+      const values = await readMany(store, [[`machines:${bid}`, null], ['meta:sync', {}]])
+      entry = values[0]
+      persistedSync = values[1] && typeof values[1] === 'object' ? values[1] : {}
+    } catch {
+      storageFailed = true
+    }
+    const effectiveSync = resolveEffectiveSyncMeta(store, bid, persistedSync)
+    const updatedAt = entry?.board?.updatedAt || effectiveSync.lastFetchAt || null
+    const updatedMs = updatedAt ? Date.parse(updatedAt) : NaN
+    const ageMs = Number.isFinite(updatedMs) ? Math.max(0, nowMs - updatedMs) : NaN
+    const failCount = Number(effectiveSync.failCount) || 0
+    const lastAttemptMs = Number(effectiveSync.lastAttemptAt) || 0
+    const schedulerStats = (() => {
+      try { return readSyncDiagnostics ? readSyncDiagnostics() : null } catch { return null }
+    })()
+    const syncFailed = storageFailed || failCount > 0 || Number(schedulerStats?.consecutiveFailures) > 0
+    const sync = {
+      updatedAt,
+      ageSeconds: Number.isFinite(ageMs) ? Math.floor(ageMs / 1000) : null,
+      stale: !Number.isFinite(ageMs) || ageMs >= 180000,
+      syncFailed,
+      failCount,
+      lastAttemptAt: lastAttemptMs > 0 ? new Date(lastAttemptMs).toISOString() : null,
+      lastErrorStage: storageFailed ? 'storage' : (effectiveSync.lastErrorStage || null),
+      lastErrorAt: effectiveSync.lastErrorAt || schedulerStats?.lastErrorAt || null,
+      ...(schedulerStats ? {
+        scheduler: {
+          running: Boolean(schedulerStats.running),
+          consecutiveSkips: Number(schedulerStats.consecutiveSkips) || 0,
+          totalSkips: Number(schedulerStats.totalSkips) || 0,
+          consecutiveFailures: Number(schedulerStats.consecutiveFailures) || 0,
+          timeouts: Number(schedulerStats.timeouts) || 0,
+          lastErrorCode: schedulerStats.lastErrorCode || null,
+          lastErrorAt: schedulerStats.lastErrorAt || null,
+        },
+      } : {}),
+    }
+    return json({ ok: true, mode: baseEnv.HAIER_MODE || 'mock', sync }, 200, { 'Cache-Control': 'no-store' })
+  })
 
   // 存储自检（管理员）：确认存储是否真的跨请求持久。
   // 关键点：不能在同一请求里「写完再读」就算通过 —— 单请求内存也能过。
   // 这里读上一次请求留下的探针值，能读到才算真持久。
   app.get('/api/debug/storage', async (c) => {
-    const token = c.req.query('token') || c.req.header('x-admin-token') || ''
-    if (!env.ADMIN_TOKEN || token !== env.ADMIN_TOKEN) {
+    const reqEnv = c.get('runtimeEnv') || env
+    if (!await checkSuperAdmin(c, reqEnv)) {
       return apiErr('forbidden', '需要管理员口令', 403)
     }
-    const info = env.__STORE_INFO__ || { kind: 'unknown', name: null }
+    const info = reqEnv.__STORE_INFO__ || { kind: 'unknown', name: null }
     const probeKey = 'probe:last'
     const previous = await store.get(probeKey, null)
     const hits = (previous?.n || 0) + 1
@@ -1471,19 +1717,19 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
   // 钉钉自检（管理员）：只回报「哪些变量有值」+ 真实换 token 的结果，
   // 不回显任何密钥。排查「配了但发不出去」时先看这里。
   app.get('/api/debug/dingtalk', async (c) => {
-    const token = c.req.query('token') || c.req.header('x-admin-token') || ''
-    if (!env.ADMIN_TOKEN || token !== env.ADMIN_TOKEN) {
+    const reqEnv = c.get('runtimeEnv') || env
+    if (!await checkSuperAdmin(c, reqEnv)) {
       return apiErr('forbidden', '需要管理员口令', 403)
     }
-    const appKey=String(env.DINGTALK_APP_KEY||'').trim(),appSecret=String(env.DINGTALK_APP_SECRET||'').trim()
+    const appKey=String(reqEnv.DINGTALK_APP_KEY||'').trim(),appSecret=String(reqEnv.DINGTALK_APP_SECRET||'').trim()
     const present = {
       appKey: Boolean(appKey),
       appSecret: Boolean(appSecret),
-      robotCode: Boolean(env.DINGTALK_ROBOT_CODE),
-      agentId: Boolean(env.DINGTALK_AGENT_ID),
-      aesKey: Boolean(env.DINGTALK_AES_KEY),
-      token: Boolean(env.DINGTALK_TOKEN),
-      webhook: Boolean(env.DINGTALK_WEBHOOK),
+      robotCode: Boolean(reqEnv.DINGTALK_ROBOT_CODE),
+      agentId: Boolean(reqEnv.DINGTALK_AGENT_ID),
+      aesKey: Boolean(reqEnv.DINGTALK_AES_KEY),
+      token: Boolean(reqEnv.DINGTALK_TOKEN),
+      webhook: Boolean(reqEnv.DINGTALK_WEBHOOK),
     }
     const out = { present, oapi: null, newApi: null, robot: null }
     const credentialsOnly=c.req.query('credentialsOnly')==='1'
@@ -1550,14 +1796,15 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
       //    这样不会给任何真实用户发消息，也能判断机器人是否可用。
       if (present.robotCode && newToken) {
         try {
-          const r = await fetch('https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend', {
+          const r = await boundedDingTalkFetch('https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend', {
             method: 'POST',
+            redirect: 'manual',
             headers: {
               'x-acs-dingtalk-access-token': newToken,
               'content-type': 'application/json',
             },
             body: JSON.stringify({
-              robotCode: env.DINGTALK_ROBOT_CODE,
+              robotCode: reqEnv.DINGTALK_ROBOT_CODE,
               userIds: ['__weshirt_probe_not_a_real_user__'],
               msgKey: 'sampleText',
               msgParam: JSON.stringify({ content: 'probe' }),
@@ -1619,8 +1866,8 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
   //   - 昵称在 TEST_NICKS 里的用户所发内容
   // 默认 dry-run，必须显式带 apply=1 才真正落库。
   app.post('/api/admin/purge-test', async (c) => {
-    const token = c.req.query('token') || c.req.header('x-admin-token') || ''
-    if (!env.ADMIN_TOKEN || token !== env.ADMIN_TOKEN) {
+    const reqEnv = c.get('runtimeEnv') || env
+    if (!await checkSuperAdmin(c, reqEnv)) {
       return apiErr('forbidden', '需要管理员口令', 403)
     }
     try {
@@ -1913,8 +2160,9 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
       board.faulty = visible.filter((m) => m.state === 'faulty').length
       board.unknown = visible.filter((m) => m.state === 'unknown').length
       const serverNow = nowISO()
+      const effectiveSync = resolveEffectiveSyncMeta(store, buildingId, sync)
       const ageMs = Math.max(0, Date.parse(serverNow) - Date.parse(board.updatedAt || ''))
-      if (mayFallback && visible.length && ageMs < 180_000 && !Number(sync.failCount)) {
+      if (mayFallback && visible.length && ageMs < 180_000 && !Number(effectiveSync.failCount)) {
         const floors = board.floors.map(floor => ({ code: floor.code, name: floor.name,
           machines: floor.machines.map(machine => ({
             id: machine.id, displayName: machine.displayName, name: machine.name, kind: machine.kind,
@@ -1931,8 +2179,8 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
       return json(
         { board, mapping: dorm && dorm !== 'guiyuan' ? {} : slotMap,
           freshness: { serverNow, updatedAt: board.updatedAt || null, ageSeconds: Number.isFinite(ageMs) ? Math.floor(ageMs / 1000) : null,
-            stale: !Number.isFinite(ageMs) || ageMs >= 180000, syncFailed: Number(sync.failCount) > 0,
-            ...(Number(sync.failCount) > 0 ? { errorStage: sync.lastErrorStage || 'unknown', eventId: sync.lastErrorEventId || null } : {}) } },
+            stale: !Number.isFinite(ageMs) || ageMs >= 180000, syncFailed: Number(effectiveSync.failCount) > 0,
+            ...(Number(effectiveSync.failCount) > 0 ? { errorStage: effectiveSync.lastErrorStage || 'unknown', eventId: effectiveSync.lastErrorEventId || null } : {}) } },
         200,
         { 'Cache-Control': 'no-store' }
       )
@@ -2305,7 +2553,7 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
       // This order preserves retry evidence and also repairs old orphaned holders.
       if (released) await store.put(occupancyKey, occ)
       if (removed) await store.put(`tasks:${userId}`, next)
-      return json({ ok: true })
+      return json({ ok: true, occupancyReleased: released })
     } catch (e) {
       return apiErr('internal', '服务暂时不可用，请稍后重试', 500)
     }
@@ -2754,11 +3002,6 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
 
   // 管理端路由（用户/留言/机器/审计）在 server/admin.js，见文件末尾 registerAdminRoutes
 
-  app.use('/api/user/profile',async(c,next)=>{
-    const uid=await bearerUser(c,env)
-    if(!uid)return next()
-    return withOperationLock(store,'profile:'+uid,()=>next())
-  })
   app.post('/api/user/profile', async (c) => {
     try {
       const userId = await bearerUser(c, env)
@@ -3821,7 +4064,8 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
       const body = await c.req.json().catch(() => ({}))
       // 这个接口的口令在 body 里（历史原因），所以单独校验，不套 checkAdmin
       const { adminToken, key, value } = body || {}
-      if (!adminSecret(env) || adminToken !== adminSecret(env)) {
+      const expectedAdmin = adminSecret(env)
+      if (!expectedAdmin || !timingSafeEqual(adminToken, expectedAdmin)) {
         return apiErr('forbidden', '口令不对', 403)
       }
       // 仅允许覆盖白名单 key
@@ -3850,7 +4094,8 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
         if (body && typeof body.k === 'string') k = body.k
       }
       const adminOk = await checkAdmin(c, env, store)
-      const keyOk = Boolean(k) && k === (await syncKeyOf(env))
+      const expectedKey = await syncKeyOf(env)
+      const keyOk = Boolean(k && expectedKey) && timingSafeEqual(k, expectedKey)
       if (!adminOk && !keyOk) {
         // 记一笔：如果 EdgeOne 的定时触发器把 payload 丢了，我们会在这里看到
         // 「有人打了但没带 key」，据此判断是该改配置还是触发器根本没跑。
@@ -3889,7 +4134,8 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
       if (!k && typeof body.k === 'string') k = body.k
 
       const adminOk = await checkAdmin(c, env, store)
-      const keyOk = Boolean(k) && k === (await syncKeyOf(env))
+      const expectedKey = await syncKeyOf(env)
+      const keyOk = Boolean(k && expectedKey) && timingSafeEqual(k, expectedKey)
       if (!adminOk && !keyOk) return apiErr('forbidden', '口令不对', 403)
 
       const list = Array.isArray(body.raws) ? body.raws : Array.isArray(body.machines) ? body.machines : null
@@ -3943,7 +4189,34 @@ export function createApp({ store, env, mobile = {}, moderation: moderationOptio
   registerAdminRoutes(app, { store, env, authorize:c=>checkAdmin(c,env,store) })
   registerAdminAccessCodeRoutes(app,{service:adminAccessCodes,store,highest:async c=>{const allowed=await isHighest(c);if(allowed)c.set('adminAccessActor',await bearerUser(c,env)||'bootstrap');return allowed}})
   const authenticate = authenticateRequest
-  const getBoard = async({buildingId}={})=>{const bid=buildingId||env.BUILDING_ID||'b1';const [entry,mapping,calibration]=await Promise.all([store.get(`machines:${bid}`,null),store.get(`mapping:${bid}`,null),readCalibrationSettings(store,bid)]);return {board:projectCalibratedBoard(entry?.board,calibration,{mapping:mapping?.mapping||{}}),mapping:mapping?.mapping||{},buildings:env.SITE_BUILDINGS}}
+  const getBoard = async ({ buildingId } = {}) => {
+    const bid = buildingId || env.BUILDING_ID || 'b1'
+    const [entry, mapping, health, savedOccupancy, calibration, site] = await Promise.all([
+      store.get(`machines:${bid}`, null),
+      store.get(`mapping:${bid}`, null),
+      store.get(`operations:health:${bid}`, {}),
+      store.get(`occupancy:${bid}`, {}),
+      readCalibrationSettings(store, bid),
+      getSiteConfig(store),
+    ])
+    const slotMap = mapping?.mapping || {}
+    const buildings = site?.buildings || env.SITE_BUILDINGS
+    if (!entry?.board) return { board: entry?.board || null, mapping: slotMap, buildings }
+    let board = projectCalibratedBoard(entry.board, calibration, { mapping: slotMap })
+    if (entry.board.updatedAt || health?.machines) board = applyMachineHealth(board, health)
+    const occupancy = Object.fromEntries(Object.entries(savedOccupancy || {}).filter(([, item]) => typeof item?.userId === 'string' && item.userId))
+    const ownerIds = [...new Set(Object.values(occupancy).map((item) => item.userId))]
+    const ownerTasks = ownerIds.length ? await readMany(store, ownerIds.map((id) => ['tasks:' + id, []])) : []
+    const tasksByUser = new Map(ownerIds.map((id, index) => [id, ownerTasks[index]]))
+    board = applyRegisteredAvailability(board, { occupancy, tasksByUser })
+    const tasksByMachine = new Map(Object.entries(occupancy).map(([machineId, item]) => {
+      const tasks = tasksByUser.get(item.userId)
+      const task = Array.isArray(tasks) ? tasks.find((t) => taskMatchesOccupancy(t, item, item.userId, machineId)) : undefined
+      return [machineId, task && !task.platformCompletedAt && !task.done && !task.takenAt ? task : undefined]
+    }).filter(([, task]) => Boolean(task)))
+    board = projectCalibratedBoard(board, calibration, { tasksByMachine })
+    return { board, mapping: slotMap, buildings }
+  }
   registerMobileRoutes(app,{store,env,authenticate,getBoard,auth:mobileAuth,atomicStore:mobileAtomicStore,pushProviders:mobile.pushProviders||mobilePush.providers,mobilePush})
   registerPermissionRoutes(app,{store,readStore:requestReadStore,authenticate,checkSuperAdmin:c=>checkSuperAdmin(c,env)})
   registerFavoriteRoutes(app,{store,env,authenticate,getBoard})

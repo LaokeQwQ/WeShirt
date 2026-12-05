@@ -1,10 +1,10 @@
 import { getSiteConfig } from './site.js'
 import { json, apiErr, randomKey } from '../packages/core/util.js'
 import { normalizeDormBuilding } from '../packages/core/buildings.js'
+import { withOperationLock } from '../packages/core/operations.js'
 
-const locks = new WeakMap()
 export function registerAnnouncementRoutes(app, { store, authenticate, checkAdmin }) {
-  const serial = (fn) => { const job = (locks.get(store) || Promise.resolve()).catch(()=>{}).then(fn); locks.set(store,job); return job.finally(()=>{if(locks.get(store)===job)locks.delete(store)}) }
+  const serial = (fn) => withOperationLock(store, 'announcements', fn)
   app.get('/api/announcements', async(c) => {
     const dorm = c.req.query('dorm') || ''
     if (dorm && !normalizeDormBuilding(dorm,(await getSiteConfig(store)).buildings)) return apiErr('bad_param','住宿楼无效')
@@ -34,11 +34,9 @@ export function registerAnnouncementRoutes(app, { store, authenticate, checkAdmi
   app.patch('/api/user/announcements',async(c)=>{
     const u=await authenticate(c);if(!u)return apiErr('unauthorized','请先登录',401)
     const b=await c.req.json().catch(()=>({}));if(b.enabled!==undefined&&typeof b.enabled!=='boolean')return apiErr('bad_param','开关无效')
-    return serial(async()=>{
-      const fresh=await store.get(`user:${u.id}`,null);if(!fresh)return apiErr('unauthorized','账号不存在',401)
-      if(b.enabled!==undefined)fresh.announcementsOn=b.enabled
-      if(b.dismiss){const list=await store.get('announcements',[]);const a=list.find((v)=>v.id===b.dismiss.id&&v.version===b.dismiss.version);if(!a)return apiErr('bad_param','公告版本无效');fresh.dismissedAnnouncements={...(fresh.dismissedAnnouncements||{}),[a.id]:a.version};const ids=new Set(list.map((v)=>v.id));fresh.dismissedAnnouncements=Object.fromEntries(Object.entries(fresh.dismissedAnnouncements).filter(([id])=>ids.has(id)))}
-      await store.put(`user:${u.id}`,fresh);return json({enabled:fresh.announcementsOn!==false,dismissed:fresh.dismissedAnnouncements||{}})
-    })
+    const fresh=await store.get(`user:${u.id}`,null);if(!fresh)return apiErr('unauthorized','账号不存在',401)
+    if(b.enabled!==undefined)fresh.announcementsOn=b.enabled
+    if(b.dismiss){const list=await store.get('announcements',[]);const a=list.find((v)=>v.id===b.dismiss.id&&v.version===b.dismiss.version);if(!a)return apiErr('bad_param','公告版本无效');fresh.dismissedAnnouncements={...(fresh.dismissedAnnouncements||{}),[a.id]:a.version};const ids=new Set(list.map((v)=>v.id));fresh.dismissedAnnouncements=Object.fromEntries(Object.entries(fresh.dismissedAnnouncements).filter(([id])=>ids.has(id)))}
+    await store.put(`user:${u.id}`,fresh);return json({enabled:fresh.announcementsOn!==false,dismissed:fresh.dismissedAnnouncements||{}})
   })
 }

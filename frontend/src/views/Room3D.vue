@@ -22,9 +22,9 @@
       </div>
 
       <!-- 上游抓取失败时看板会停在旧数据，不提示就会让人白跑一趟 -->
-      <div v-if="staleMin !== null" class="stale-chip">
-        数据是 {{ staleMin }} 分钟前的，可能不是最新
-      </div>
+      <button v-if="staleMin !== null" type="button" class="stale-chip" @click="retrySync">
+        数据是 {{ formatStaleAge(staleMin) }}前的，点此重试
+      </button>
       <div v-if="dataError" class="room-refresh-error" role="status"><span>{{ dataError }}</span><button type="button" @click="retrySync">重试刷新</button></div>
 
       <div class="orientation">{{ layout.orientation }}</div>
@@ -147,7 +147,7 @@ import TaskDetailsForm from '../components/TaskDetailsForm.vue'
 import CareRecord from '../components/CareRecord.vue'
 import MachineFeedback from '../components/MachineFeedback.vue'
 import { availableRoomHeight } from '../room/panelViewport'
-import { loadBoard } from '../boardQuery'
+import { loadBoard, formatStaleAge } from '../boardQuery'
 import { taskQuery, taskSessionKey } from '../taskQuery'
 import { useDormStore } from '../stores/dorm'
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js'
@@ -239,7 +239,12 @@ function registrationState(kind) {
 
 // 每个任务的预计提醒时间（展示用，和真正下发的口径一致）
 const previewEndText = computed(() => {
-  const t = registrationMode.value === 'machine' ? Date.parse(selected.value?.finishAt || '') || clockNow.value + machineLeftMin.value * 60000 : clockNow.value + chosenMinutes.value * 60000
+  const mins = Number(chosenMinutes.value)
+  const safeMins = Number.isFinite(mins) && mins > 0 ? Math.min(180, Math.round(mins)) : 30
+  const t = registrationMode.value === 'machine'
+    ? Date.parse(selected.value?.finishAt || '') || clockNow.value + machineLeftMin.value * 60000
+    : clockNow.value + safeMins * 60000
+  if (!Number.isFinite(t)) return '--:--'
   return new Date(t).toLocaleTimeString('zh-CN', {
     hour: '2-digit',
     minute: '2-digit',
@@ -248,7 +253,7 @@ const previewEndText = computed(() => {
 })
 
 function resetRegisterMode() {
-  registrationMode.value = machineRemainingMinutes(selected.value) > 0 ? 'machine' : 'duration'
+  registrationMode.value = machineRemainingMinutes(selected.value, clockNow.value) > 0 ? 'machine' : 'duration'
   chosenMinutes.value = 30; program.value = ''; programLabel.value = '标准洗 30分钟'
   dryMinutes.value = 60
   noteText.value = ''; useDisinfectant.value = false; selfCleaned.value = false
@@ -379,32 +384,29 @@ async function submitProof() {
   }
 }
 
-// 烘干机「卡住」检测：剩余分钟数长时间不变 = 很可能跳闸/断电。
-// 只针对当前打开面板的机器（面板上才有意义），每 30 秒采样一次。
-// 注意用 leftMin：这是 buildBoard 由 finishAt 算出来的剩余分钟，
-// 机器对象上**没有** remainMin 这个字段。
-const stuckState = ref({ id: '', remain: null, at: 0, min: 0 })
+// 烘干机卡住检测：看板仍在正常刷新，但上游返回的剩余时长和结束时间长时间不变，可能跳闸或断电。
+// 必须对比上游原始值（upstreamLeftMin / upstreamFinishAt），避免被本地倒计时掩盖。
+const stuckState = ref({ id: '', key: '', at: 0, min: 0 })
 const stuckTimer = setInterval(() => {
+  if (document.visibilityState === 'hidden' || disposed) return
   const s = selected.value
-  if (!s || s.kind !== 'dryer' || s.state === 'idle' || s.state === 'faulty') {
-    if (stuckState.value.id) stuckState.value = { id: '', remain: null, at: 0, min: 0 }
+  if (!s || s.kind !== 'dryer' || s.state !== 'occupied' || staleMin.value !== null) {
+    if (stuckState.value.id) stuckState.value = { id: '', key: '', at: 0, min: 0 }
+    return
+  }
+  const left = s.upstreamLeftMin
+  if (left == null || left <= 0) {
+    if (stuckState.value.id) stuckState.value = { id: '', key: '', at: 0, min: 0 }
     return
   }
   const now = Date.now()
+  const key = `${left}|${s.upstreamFinishAt || ''}`
   const st = stuckState.value
-  const left = s.leftMin
-  // 剩余时间读不到（null/undefined）就不要当成「没变化」，否则会误报
-  if (left == null) {
-    if (stuckState.value.id) stuckState.value = { id: '', remain: null, at: 0, min: 0 }
-    return
-  }
-  if (st.id !== s.machineId || st.remain !== left) {
-    stuckState.value = { id: s.machineId, remain: left, at: now, min: 0 }
+  if (st.id !== s.machineId || st.key !== key) {
+    stuckState.value = { id: s.machineId, key, at: now, min: 0 }
   } else {
     const min = Math.floor((now - st.at) / 60000)
     stuckState.value = { ...st, min }
-    // 通知由**服务端 sync** 负责（不依赖有没有人开着页面）。
-    // 这里只负责界面提示，不再自己发请求，避免同一件事被通知两次。
   }
 }, 30000)
 function stuckMinFor(id) {
@@ -425,20 +427,21 @@ async function submitRegistration(kind) {
   const session = taskSessionKey(userStore)
   submitting.value = true
   try {
-    registrationBody(registrationState(kind))
+    registrationBody(registrationState(kind), clockNow.value)
     const result = await confirmAction({
       read: () => registrationState(kind),
-      describe: registrationDescription,
-      execute: (snapshot) => api('/api/tasks', { method: 'POST', body: registrationBody(snapshot) }),
+      describe: (snapshot) => registrationDescription(snapshot, clockNow.value),
+      execute: (snapshot) => api('/api/tasks', { method: 'POST', body: registrationBody(snapshot, clockNow.value) }),
       onChanged: () => showToast('机器或填写内容已变化，请检查后重新确认'),
     })
     if (result.status !== 'submitted') return
     taskQuery.invalidate(session)
+    loadBoard.invalidate()
     if (disposed || session !== taskSessionKey(userStore)) return
     showToast({ message: '已登记，提醒计时已保存', className: 'user-action-feedback' })
     noteText.value = ''
     useDisinfectant.value = false; selfCleaned.value = false
-    await syncData()
+    await syncData(true)
   } catch (e) {
     showToast(e?.message || '登记失败')
   } finally {
@@ -485,7 +488,8 @@ async function urgeOccupier() {
     } else {
       showToast(`已提醒（第 ${r?.count || 1} 次）${r?.dmSent ? '·钉钉已送达' : ''}`)
     }
-    await syncData()
+    loadBoard.invalidate()
+    await syncData(true)
   } catch (e) {
     showToast(e?.message || '提醒失败')
   } finally {
@@ -507,7 +511,8 @@ async function recoverFault() {
     })
     if (result.status !== 'submitted') return
     showToast({ message: '恢复报告已提交，请核对机器状态', className: 'user-action-feedback' })
-    await syncData()
+    loadBoard.invalidate()
+    await syncData(true)
   } catch (e) {
     showToast(e?.message || '恢复失败')
   } finally {
@@ -546,6 +551,8 @@ let scene = null
 let camera = null
 let controls = null
 let rafId = 0
+let resizeFrame = 0
+let contextLostTimer = null
 let resizeHandler = null
 let visHandler = null
 let clickTargets = [] // 可拾取的 mesh 列表
@@ -567,17 +574,17 @@ let timer = null
 let flicker = 0
 let prevT = 0
 
-function goBack() {
-  router.push('/list')
-}
-
 function goList() {
   router.push('/list')
 }
 
 // ─────────────────────────────────────────────────────────────
-// 共享几何 / 材质缓存（性能：8 台机器复用同一批 geometry）
+// 共享几何 / 材质缓存（按 WebGL 上下文生命周期创建和释放，避免销毁后复进黑屏）
 // ─────────────────────────────────────────────────────────────
+let GEO = null
+let WATER_FRONT_MAT = null
+let DRUM_MATS = null
+
 function makeDrumLifter() {
   // 截面的宽底贴筒壁，窄顶朝筒心。
   const profile = new THREE.Shape()
@@ -595,31 +602,56 @@ function makeDrumLifter() {
   geometry.rotateY(Math.PI / 2)
   return geometry
 }
-const GEO = {
-  body: new THREE.BoxGeometry(0.62, 0.95, 0.66),
-  bodyDryer: new THREE.BoxGeometry(0.62, 1.02, 0.66),
-  top: new THREE.BoxGeometry(0.66, 0.045, 0.7),
-  panel: new THREE.BoxGeometry(0.016, 0.12, 0.52),
-  glass: new THREE.SphereGeometry(0.31, 24, 8, 0, Math.PI * 2, 0, 0.52), // 微凸舷窗穹面（半径≈0.155）
-  glassDryer: new THREE.SphereGeometry(0.36, 24, 8, 0, Math.PI * 2, 0, 0.52), // 半径≈0.18
-  bezel: new THREE.RingGeometry(0.155, 0.237, 48), // 实心门框盘（让门读起来是"门"而不是光圈）
-  bezelDryer: new THREE.RingGeometry(0.18, 0.262, 48),
-  ring: new THREE.TorusGeometry(0.238, 0.022, 12, 48),
-  ringDryer: new THREE.TorusGeometry(0.263, 0.022, 12, 48),
-  base: new THREE.BoxGeometry(0.72, 0.035, 0.76),
-  lifter: makeDrumLifter(),
-  drumBase: new THREE.CylinderGeometry(0.19, 0.19, 0.012, 32),
-  drumBaseDryer: new THREE.CylinderGeometry(0.214, 0.214, 0.012, 32),
-  drumLip: new THREE.TorusGeometry(0.164, 0.01, 8, 32),
-  drumLipDryer: new THREE.TorusGeometry(0.184, 0.01, 8, 32),
-  vent: new THREE.BoxGeometry(0.34, 0.012, 0.03),
-  boot: new THREE.CylinderGeometry(0.225, 0.225, 0.07, 36, 1, true),
-  bootDryer: new THREE.CylinderGeometry(0.25, 0.25, 0.07, 36, 1, true),
-  waterDisc: new THREE.CircleGeometry(0.17, 24),
-  waterFront: null, // 延迟到 makeWaterFrontGeo 定义后填充
-  waterFrontDryer: null,
-  hit: new THREE.CircleGeometry(0.34, 16), // 隐形拾取盘（舱门中心，加大容错）
-  hitDryer: new THREE.CircleGeometry(0.37, 16)
+
+function createSharedRoomAssets() {
+  GEO = {
+    top: new THREE.BoxGeometry(0.66, 0.045, 0.7),
+    panel: new THREE.BoxGeometry(0.016, 0.12, 0.52),
+    glass: new THREE.SphereGeometry(0.31, 24, 8, 0, Math.PI * 2, 0, 0.52), // 微凸舷窗穹面（半径≈0.155）
+    glassDryer: new THREE.SphereGeometry(0.36, 24, 8, 0, Math.PI * 2, 0, 0.52), // 半径≈0.18
+    bezel: new THREE.RingGeometry(0.155, 0.237, 48), // 实心门框盘（让门读起来是"门"而不是光圈）
+    bezelDryer: new THREE.RingGeometry(0.18, 0.262, 48),
+    ring: new THREE.TorusGeometry(0.238, 0.022, 12, 48),
+    ringDryer: new THREE.TorusGeometry(0.263, 0.022, 12, 48),
+    base: new THREE.BoxGeometry(0.72, 0.035, 0.76),
+    lifter: makeDrumLifter(),
+    drumBase: new THREE.CylinderGeometry(0.19, 0.19, 0.012, 32),
+    drumBaseDryer: new THREE.CylinderGeometry(0.214, 0.214, 0.012, 32),
+    drumLip: new THREE.TorusGeometry(0.164, 0.01, 8, 32),
+    drumLipDryer: new THREE.TorusGeometry(0.184, 0.01, 8, 32),
+    vent: new THREE.BoxGeometry(0.34, 0.012, 0.03),
+    boot: new THREE.CylinderGeometry(0.225, 0.225, 0.07, 36, 1, true),
+    bootDryer: new THREE.CylinderGeometry(0.25, 0.25, 0.07, 36, 1, true),
+    waterDisc: new THREE.CircleGeometry(0.17, 24),
+    waterFront: makeWaterFrontGeo(0.19),
+    hit: new THREE.CircleGeometry(0.34, 16), // 隐形拾取盘（舱门中心，加大容错）
+    hitDryer: new THREE.CircleGeometry(0.37, 16),
+  }
+  WATER_FRONT_MAT = new THREE.MeshStandardMaterial({
+    color: 0x5aa9e6,
+    transparent: true,
+    opacity: 0.45,
+    roughness: 0.2,
+    metalness: 0.2,
+    emissive: new THREE.Color(0x1d4361),
+    emissiveIntensity: 0.7,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  })
+  DRUM_MATS = {
+    // 不锈钢滚筒：亮银，不再用深灰/黑色桶底
+    base: new THREE.MeshStandardMaterial({ color: 0xc5ced6, roughness: 0.53, metalness: 0.74 }),
+    lip: new THREE.MeshStandardMaterial({ color: 0xe4ebf1, roughness: 0.18, metalness: 0.95 }),
+    cloth: [0xf4f7fb, 0x2f4f86, 0xb4232c, 0x8d97a3, 0xd7c4a1].map(
+      (c) =>
+        new THREE.MeshStandardMaterial({
+          color: c,
+          roughness: 0.94,
+          metalness: 0,
+          side: THREE.DoubleSide,
+        })
+    ),
+  }
 }
 
 // 布团：细分球 + 多倍频顶点位移 + 随机压扁，揉出"皱成一团衣物"的感觉
@@ -735,22 +767,6 @@ function makeWaterFrontGeo(radius) {
   return new THREE.ShapeGeometry(shape, 24)
 }
 
-const WATER_FRONT_MAT = new THREE.MeshStandardMaterial({
-  color: 0x5aa9e6,
-  transparent: true,
-  opacity: 0.45,
-  roughness: 0.2,
-  metalness: 0.2,
-  emissive: new THREE.Color(0x1d4361),
-  emissiveIntensity: 0.7,
-  side: THREE.DoubleSide,
-  depthWrite: false
-})
-
-// 填充共享的水线截面几何（洗衣机 / 烘干机两种桶径）
-GEO.waterFront = makeWaterFrontGeo(0.19)
-GEO.waterFrontDryer = makeWaterFrontGeo(0.214)
-
 // 圆角矩形路径
 function roundRect(ctx, x, y, w, h, r) {
   ctx.beginPath()
@@ -811,21 +827,6 @@ function perforatedMetalTexture() {
   tex.colorSpace = THREE.SRGBColorSpace
   tex.wrapS = tex.wrapT = THREE.RepeatWrapping
   return tex
-}
-
-const DRUM_MATS = {
-  // 不锈钢滚筒：亮银，不再用深灰/黑色桶底
-  base: new THREE.MeshStandardMaterial({ color: 0xc5ced6, roughness: 0.53, metalness: 0.74 }),
-  lip: new THREE.MeshStandardMaterial({ color: 0xe4ebf1, roughness: 0.18, metalness: 0.95 }),
-  cloth: [0xf4f7fb, 0x2f4f86, 0xb4232c, 0x8d97a3, 0xd7c4a1].map(
-    (c) =>
-      new THREE.MeshStandardMaterial({
-        color: c,
-        roughness: 0.94,
-        metalness: 0,
-        side: THREE.DoubleSide
-      })
-  )
 }
 
 // 桶内可视化：运行时显示衣物与水面
@@ -950,7 +951,7 @@ function buildMachine(slot) {
     roughness: 0.4,
     metalness: 0.35
   })
-  const top = new THREE.Mesh(new THREE.BoxGeometry(0.66, 0.045, 0.7), topMat)
+  const top = new THREE.Mesh(GEO.top, topMat)
   top.position.y = bodyH + 0.022
   top.castShadow = true
   group.add(top)
@@ -959,7 +960,7 @@ function buildMachine(slot) {
   if (isDryer) {
     const ventMat = new THREE.MeshStandardMaterial({ color: 0x111821, roughness: 0.8 })
     for (let i = 0; i < 3; i++) {
-      const vent = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.012, 0.03), ventMat)
+      const vent = new THREE.Mesh(GEO.vent, ventMat)
       vent.position.set(0, bodyH + 0.048, -0.16 + i * 0.06)
       group.add(vent)
     }
@@ -967,7 +968,7 @@ function buildMachine(slot) {
 
   // 控制面板（正面顶部一条深色）
   const panelMat = new THREE.MeshStandardMaterial({ color: 0x141b25, roughness: 0.5 })
-  const panel = new THREE.Mesh(new THREE.BoxGeometry(0.016, 0.12, 0.52), panelMat)
+  const panel = new THREE.Mesh(GEO.panel, panelMat)
   panel.position.set(facing * 0.315, bodyH - 0.11, 0)
   group.add(panel)
 
@@ -1054,7 +1055,7 @@ function buildMachine(slot) {
 
   // 底座垫
   const baseMat = new THREE.MeshStandardMaterial({ color: 0x0d131c, roughness: 0.9 })
-  const base = new THREE.Mesh(new THREE.BoxGeometry(0.72, 0.035, 0.76), baseMat)
+  const base = new THREE.Mesh(GEO.base, baseMat)
   base.position.y = 0.017
   base.receiveShadow = true
   group.add(base)
@@ -2298,8 +2299,9 @@ function fitCamera() {
 function initThree() {
   const el = stageRef.value
   if (!el) return
-  const w = el.clientWidth
-  const h = el.clientHeight
+  const w = Math.max(1, el.clientWidth)
+  const h = Math.max(1, el.clientHeight)
+  createSharedRoomAssets()
 
   // preserveDrawingBuffer 会让每帧多一次缓冲拷贝，移动端实测明显掉帧。
   // 只有我截图（无头浏览器需读像素）时才需要，所以用 ?shot=1 单独打开。
@@ -2457,15 +2459,27 @@ function initThree() {
   renderer.domElement.addEventListener('webglcontextlost', onContextLost)
   renderer.domElement.addEventListener('webglcontextrestored', onContextRestored)
 
-  resizeHandler = () => {
-    if (!renderer || !camera) return
-    const nw = el.clientWidth
-    const nh = el.clientHeight
-    if (!nw || !nh) return
+  const applyResize = () => {
+    resizeFrame = 0
+    if (!renderer || !camera || !stageRef.value || disposed || contextFailed) return
+    const nw = stageRef.value.clientWidth
+    const nh = stageRef.value.clientHeight
+    if (nw <= 0 || nh <= 0) return
+    renderer.setPixelRatio(roomPixelRatio(qualityTier, window.devicePixelRatio || 1))
     renderer.setSize(nw, nh)
     camera.aspect = nw / nh
     fitCamera()
     camera.updateProjectionMatrix()
+    // 面板展开/收起会触发 resize；立即补画一帧，避免 4fps 空闲模式下短暂黑屏。
+    rafAccMs = Infinity
+    if (!rafId && document.visibilityState === 'visible') rafId = requestAnimationFrame(animate)
+    else if (scene) {
+      try { renderer.render(scene, camera) } catch { failScene('render_failed') }
+    }
+  }
+  resizeHandler = () => {
+    if (resizeFrame) return
+    resizeFrame = requestAnimationFrame(applyResize)
   }
   window.addEventListener('resize', resizeHandler)
   if (typeof ResizeObserver !== 'undefined') {
@@ -2480,7 +2494,7 @@ function initThree() {
     performanceWindow = { at: 0, frames: 0, sent: performanceWindow.sent }
     qualityMonitor.reset(performance.now())
     if (document.visibilityState === 'visible' && !contextFailed) {
-      if (!layout.preview) syncData(true).catch(e => { dataError.value = e?.message || '刷新失败，保留上次有效状态' })
+      if (!layout.preview && !loading.value) syncData(true).catch(e => { dataError.value = e?.message || '刷新失败，保留上次有效状态' })
       lastRafTs = 0
       rafAccMs = 0
       timer?.reset()
@@ -2527,10 +2541,20 @@ function onControlsChange() { lastInteractionAt = performance.now() }
 
 function onContextLost(event) {
   event.preventDefault()
-  failScene('context_lost')
+  contextFailed = true
+  cancelAnimationFrame(rafId)
+  rafId = 0
+  clearTimeout(contextLostTimer)
+  // 移动端后台切换可能短暂丢失 WebGL 上下文，预留 3 秒恢复窗口再退回 2D 提示页。
+  contextLostTimer = setTimeout(() => {
+    contextLostTimer = null
+    if (!disposed && contextFailed) failScene('context_lost')
+  }, 3000)
 }
 
 function failScene(reason) {
+  clearTimeout(contextLostTimer)
+  contextLostTimer = null
   contextFailed = true
   cancelAnimationFrame(rafId)
   rafId = 0
@@ -2540,6 +2564,8 @@ function failScene(reason) {
 }
 
 function onContextRestored() {
+  clearTimeout(contextLostTimer)
+  contextLostTimer = null
   if (disposed) return
   contextFailed = false
   releaseThree()
@@ -2727,6 +2753,7 @@ function onPointerUp(e) {
   lastInteractionAt = performance.now()
 
   const rect = renderer.domElement.getBoundingClientRect()
+  if (!rect.width || !rect.height) return
   pointerNdc.set(
     ((e.clientX - rect.left) / rect.width) * 2 - 1,
     -((e.clientY - rect.top) / rect.height) * 2 + 1
@@ -2895,6 +2922,7 @@ function applyDrumVisual(m) {
 // 排队可视化：机器前每排一个人就放一个待洗桶（盆里泡着衣物）
 const QUEUE_BUCKET_COLORS = [0x3f8fd2, 0xd26a8a, 0x4fae86, 0xd9a13f]
 function updateQueueVisuals() {
+  if (!DRUM_MATS) return
   const counts = new Map()
   if (!boardLayoutOnly.value) for (const entry of queueList.value) counts.set(entry.machineId, (counts.get(entry.machineId) || 0) + 1)
   for (const m of machines) {
@@ -2956,12 +2984,13 @@ async function syncData(force = false) {
 
 function refreshRoomSupplements(force = false) {
   if (supplementPending && !force) return
+  const dormCode = dorm.code
   const owner = userStore.user?.id || ''
   const job = Promise.all([
-    api('/api/queue?dorm=guiyuan', { auth: 'optional', timeout: 6000 }).catch(() => null),
-    api('/api/occupancy?building=b1', { auth: false, timeout: 6000 }).catch(() => null),
+    api('/api/queue?dorm=' + encodeURIComponent(dormCode), { auth: 'optional', timeout: 6000 }).catch(() => null),
+    api('/api/occupancy?dorm=' + encodeURIComponent(dormCode), { auth: false, timeout: 6000 }).catch(() => null),
   ]).then(([queueData, occData]) => {
-    if (supplementPending !== job || disposed || dorm.code !== 'guiyuan' || (userStore.user?.id || '') !== owner) return
+    if (supplementPending !== job || disposed || dorm.code !== dormCode || (userStore.user?.id || '') !== owner) return
     if (queueData) queueList.value = queueData.queue || []
     if (occData) occupancyMap.value = occData.occupancy || {}
     updateQueueVisuals()
@@ -2970,9 +2999,10 @@ function refreshRoomSupplements(force = false) {
 }
 
 async function performSyncData(force) {
-  refreshRoomSupplements()
-  const data = await loadBoard({ force, dorm: 'guiyuan' })
-  if (disposed || dorm.code !== 'guiyuan') return
+  const dormCode = dorm.code
+  refreshRoomSupplements(force)
+  const data = await loadBoard({ force, dorm: dormCode })
+  if (disposed || dorm.code !== dormCode) return
   applyMachineBoard(data)
 }
 
@@ -3017,6 +3047,8 @@ function applyMachineBoard(data) {
               : hit.state || 'unknown',
           leftMin: hit.leftMin,
           finishAt: hit.finishAt,
+          upstreamLeftMin: hit.leftMin,
+          upstreamFinishAt: hit.finishAt || '',
           estimated: hit.estimated,
           availabilityLabel: hit.availabilityLabel || '',
           registrationPending: hit.registrationPending === true,
@@ -3160,7 +3192,8 @@ async function toggleQueue() {
       await api('/api/queue', { method: 'POST', body: { machineId: selected.value.machineId } })
       showToast('已排队，轮到你会提醒你')
     }
-    await syncData()
+    refreshRoomSupplements(true)
+    await syncData(true)
   } catch (e) {
     showToast(e?.message || '操作失败')
   } finally {
@@ -3190,7 +3223,7 @@ async function bootstrap() {
     boardReady.value = true
     applyInitialFocus()
   } else {
-    const cached = loadBoard.peek('guiyuan')
+    const cached = loadBoard.peek(dorm.code)
     if (cached) {
       try { applyMachineBoard(cached) }
       catch (e) { dataError.value = e?.message || '暂时无法读取机器状态' }
@@ -3240,7 +3273,6 @@ onMounted(() => {
   window.addEventListener('resize', updateRoomViewport)
   window.visualViewport?.addEventListener('resize', updateRoomViewport)
   window.visualViewport?.addEventListener('scroll', updateRoomViewport)
-  document.addEventListener('visibilitychange', refreshVisibleBoard)
   window.addEventListener('online', refreshVisibleBoard)
   if (layout && !layout.preview) unsubscribeBoard = loadBoard.onInvalidate(() => {
     if (document.visibilityState !== 'visible' || loading.value) return
@@ -3286,8 +3318,12 @@ function samplePerformance() {
 }
 
 function releaseThree() {
+  clearTimeout(contextLostTimer)
+  contextLostTimer = null
   cancelAnimationFrame(rafId)
   rafId = 0
+  cancelAnimationFrame(resizeFrame)
+  resizeFrame = 0
   resizeObserver?.disconnect()
   resizeObserver = null
   window.removeEventListener('resize', resizeHandler)
@@ -3307,12 +3343,20 @@ function releaseThree() {
   if (scene) scene.environment = null
   environmentTarget?.dispose()
   environmentTarget = null
-  disposeObjectResources(scene, [...Object.values(GEO), ...(garmentAssets?.geometries || [])], [DRUM_MATS.base, DRUM_MATS.lip, ...DRUM_MATS.cloth, garmentAssets?.material])
+  disposeObjectResources(
+    scene,
+    [...(GEO ? Object.values(GEO) : []), ...(garmentAssets?.geometries || [])],
+    [...(DRUM_MATS ? [DRUM_MATS.base, DRUM_MATS.lip, ...DRUM_MATS.cloth] : []), WATER_FRONT_MAT, garmentAssets?.material]
+  )
+  GEO = null
+  WATER_FRONT_MAT = null
+  DRUM_MATS = null
   garmentAssets = null
+  drumMetalTexture?.dispose()
   drumMetalTexture = null
+  renderer?.domElement.remove()
   renderer?.renderLists.dispose()
   renderer?.dispose()
-  renderer?.domElement.remove()
   renderer = scene = camera = controls = timer = null
   windowSashes.length = 0
   machines.length = 0
@@ -3332,7 +3376,6 @@ onUnmounted(() => {
   window.removeEventListener('resize', updateRoomViewport)
   window.visualViewport?.removeEventListener('resize', updateRoomViewport)
   window.visualViewport?.removeEventListener('scroll', updateRoomViewport)
-  document.removeEventListener('visibilitychange', refreshVisibleBoard)
   window.removeEventListener('online', refreshVisibleBoard)
   unsubscribeBoard?.()
   clearInterval(countdownTimer)
@@ -3456,19 +3499,22 @@ onUnmounted(() => {
   backdrop-filter: blur(6px);
 }
 
-/* 数据过期提示：放在图例下方，低饱和的琥珀色，不抢画面但看得见 */
+/* 数据过期提示：放在图例下方，低饱和的琥珀色，不抢画面但看得见，可点击立即重试 */
 .stale-chip {
   position: absolute;
+  z-index: 4;
   top: 44px;
   left: 12px;
-  padding: 4px 10px;
+  padding: 5px 10px;
   border-radius: 999px;
-  background: rgba(120, 53, 15, 0.72);
-  border: 1px solid rgba(245, 158, 11, 0.35);
+  background: rgba(120, 53, 15, 0.8);
+  border: 1px solid rgba(245, 158, 11, 0.45);
   color: #fcd34d;
   font-size: 11px;
+  line-height: 1.3;
   backdrop-filter: blur(6px);
-  pointer-events: none;
+  pointer-events: auto;
+  cursor: pointer;
 }
 
 .legend .dot {

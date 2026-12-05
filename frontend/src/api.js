@@ -95,8 +95,18 @@ function getDeviceSecret(create = true) {
   }
 }
 
+function readStorage(key) {
+  try { return localStorage.getItem(key) || '' } catch { return '' }
+}
+function writeStorage(key, value) {
+  try {
+    if (value) localStorage.setItem(key, value)
+    else localStorage.removeItem(key)
+  } catch { /* 隐私模式或受限 WebView 无法写入时保留内存态 */ }
+}
+
 // 模块内 token 缓存，避免每次请求都读 localStorage
-let token = localStorage.getItem(TOKEN_KEY) || ''
+let token = readStorage(TOKEN_KEY)
 let sessionRevision = 0
 
 // 401 重认证后回调（由 stores/user.js 注册，用于同步 pinia 状态）
@@ -107,8 +117,7 @@ export function onReauth(fn) { reauthHook = fn }
 export function setToken(t) {
   sessionRevision++
   token = t || ''
-  if (t) localStorage.setItem(TOKEN_KEY, t)
-  else localStorage.removeItem(TOKEN_KEY)
+  writeStorage(TOKEN_KEY, token)
 }
 export function getToken() { return token }
 
@@ -127,10 +136,10 @@ function fireNeedLogin() {
 // 匿名注册 / 续用身份（契约 POST /api/auth）
 // 现在只做「设备密钥换 token」：身份只能由钉钉登录产生。
 // 没有绑定过的设备返回 need_login，这里转成 NEED_LOGIN 抛给上层。
-const reauth = createSingleFlight(async function ({ silent = false } = {}) {
+let reauthWantsLogin = false
+const reauthFlight = createSingleFlight(async function () {
   const device = getDeviceSecret(false)
   if (!device) {
-    if (!silent) fireNeedLogin()
     throw apiError('请先登录', { status: 401, code: 'need_login', sentinel: true })
   }
   const revision = sessionRevision
@@ -142,20 +151,35 @@ const reauth = createSingleFlight(async function ({ silent = false } = {}) {
     signal: AbortSignal.timeout(10000),
     cache: 'no-store',
   }) } catch { throw apiError('登录请求网络异常，请重试', { code: 'network_error' }) }
-  if (revision !== sessionRevision || String(localStorage.getItem(DEVICE_KEY)||'').toLowerCase() !== device) throw apiError('登录状态已变化，请重试', { status:409, code:'session_changed' })
+  if (revision !== sessionRevision || readStorage(DEVICE_KEY).toLowerCase() !== device) throw apiError('登录状态已变化，请重试', { status:409, code:'session_changed' })
   if (res.status === 401) {
-    if (!silent) fireNeedLogin()
     throw await responseError(res, '请先登录', { sentinel: true })
   }
   if (!res.ok) throw await responseError(res, '登录状态已失效')
   const data = await res.json().catch(() => null)
   if (!data?.token || !data?.user?.id) throw apiError('登录响应无效，请重新登录', { status: res.status, eventId: res.headers.get('X-Event-ID'), code: 'invalid_response' })
-  if (revision !== sessionRevision || String(localStorage.getItem(DEVICE_KEY)||'').toLowerCase() !== device) throw apiError('登录状态已变化，请重试', { status:409, code:'session_changed' })
+  if (revision !== sessionRevision || readStorage(DEVICE_KEY).toLowerCase() !== device) throw apiError('登录状态已变化，请重试', { status:409, code:'session_changed' })
   setToken(data.token)
-  if (data.user?.id) localStorage.setItem(UUID_KEY, data.user.id)
+  if (data.user?.id) writeStorage(UUID_KEY, data.user.id)
   if (reauthHook) reauthHook(token, data.user)
   return data
 })
+
+async function reauth({ silent = false } = {}) {
+  if (!silent) reauthWantsLogin = true
+  try {
+    return await reauthFlight()
+  } catch (error) {
+    const shouldRedirect = reauthWantsLogin && (error?.status === 401 || error?.message === NEED_LOGIN)
+    if (shouldRedirect) {
+      reauthWantsLogin = false
+      fireNeedLogin()
+    }
+    throw error
+  } finally {
+    if (!silent) reauthWantsLogin = false
+  }
+}
 
 // Explicit device restoration shares the same request/payload as 401 renewal.
 // A public-page startup probe can stay silent when this is a new device.
@@ -175,7 +199,7 @@ export async function claimCode(code) {
     throw apiError(data?.error?.message || '登录已过期，请重新登录', { status: res.status, eventId: res.headers.get('X-Event-ID') || data?.error?.eventId, code: data?.error?.code || 'invalid_response' })
   }
   setToken(data.token)
-  if (data.user?.id) localStorage.setItem(UUID_KEY, data.user.id)
+  if (data.user?.id) writeStorage(UUID_KEY, data.user.id)
   if (reauthHook) reauthHook(data.token, data.user)
   return data
 }
@@ -230,33 +254,36 @@ export async function streamAssistantChat(body, { signal, onDelta, onReset }) {
   const path = '/api/assistant/chat/stream'
   const started = performance.now()
   const context = getTelemetryContext()
-  const sentToken = token
+  const initialUser = readStorage(UUID_KEY)
+  let sentToken = token
   const controller = new AbortController()
   const abort = () => controller.abort()
   if (signal.aborted) abort()
   else signal.addEventListener('abort', abort, { once: true })
   let response, status = 0, eventId, timedOut = false
   const timer = setTimeout(() => { timedOut = true; abort() }, 70000)
+  const sameOwner = () => token === sentToken || Boolean(initialUser && token && readStorage(UUID_KEY) === initialUser)
+  const openStream = () => fetch(BASE + path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', Authorization: 'Bearer ' + sentToken },
+    body: JSON.stringify(body), signal: controller.signal, cache: 'no-store', redirect: 'error',
+  })
   try {
     if (signal.aborted) throw new DOMException('Request aborted', 'AbortError')
     if (!sentToken) throw apiError('请重新登录后再提问', { status: 401, code: 'unauthorized' })
-    response = await fetch(BASE + path, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', Authorization: 'Bearer ' + sentToken },
-      body: JSON.stringify(body), signal: controller.signal, cache: 'no-store', redirect: 'error',
-    })
+    response = await openStream()
     status = response.status
     eventId = response.headers.get('X-Event-ID')
     if (!response.ok) throw await responseError(response, '助手暂时无法连接')
     const guard = callback => value => {
-      if (token !== sentToken) abort()
+      if (!sameOwner()) abort()
       if (!controller.signal.aborted) callback(value)
     }
     const result = await readAssistantEvents(response, { signal: controller.signal, onDelta: guard(onDelta), onReset: guard(onReset), makeError: apiError })
-    if (token !== sentToken) throw new DOMException('Session changed', 'AbortError')
+    if (!sameOwner()) throw new DOMException('Session changed', 'AbortError')
     return result
   } catch (problem) {
-    if (signal.aborted || token !== sentToken) throw new DOMException('Request aborted', 'AbortError')
+    if (signal.aborted || !sameOwner()) throw new DOMException('Request aborted', 'AbortError')
     const error = problem?.eventId && !timedOut ? problem : apiError(timedOut ? '助手回答超时，已停止接收' : '与助手的连接中断，请重试', {
       code: timedOut ? 'timeout' : 'network_error', eventId,
     })
@@ -273,27 +300,47 @@ export async function streamAssistantChat(body, { signal, onDelta, onReset }) {
 
 export async function transcribeAssistantAudio(audio, signal) {
   const path = '/api/assistant/transcribe'
-  const sentToken = token
+  const initialUser = readStorage(UUID_KEY)
+  let sentToken = token
   if (!sentToken) throw apiError('请先登录再使用语音输入', { status: 401, code: 'unauthorized' })
   const controller = new AbortController()
   const abort = () => controller.abort()
   if (signal.aborted) abort()
   else signal.addEventListener('abort', abort, { once: true })
   const timer = setTimeout(abort, 25000)
+  const sameOwner = () => token === sentToken || Boolean(initialUser && token && readStorage(UUID_KEY) === initialUser)
+  const sendAudio = () => fetch(BASE + path, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + sentToken, 'Content-Type': 'audio/wav' },
+    body: audio, signal: controller.signal, cache: 'no-store', redirect: 'error',
+  })
+  let authCleared = false
   try {
-    const response = await fetch(BASE + path, {
-      method: 'POST',
-      headers: { Authorization: 'Bearer ' + sentToken, 'Content-Type': 'audio/wav' },
-      body: audio, signal: controller.signal, cache: 'no-store', redirect: 'error',
-    })
+    let response = await sendAudio()
+    if (response.status === 401 && !signal.aborted) {
+      if (response.body && !response.bodyUsed) void response.body.cancel().catch(() => {})
+      if (token === sentToken) {
+        try { await reauth({ silent: false }) }
+        catch (err) {
+          if (token === sentToken && (err?.status === 401 || err?.message === NEED_LOGIN)) {
+            authCleared = true
+            setToken('')
+          }
+          throw err
+        }
+      }
+      if (signal.aborted || !sameOwner() || !token) throw new DOMException('Session changed', 'AbortError')
+      sentToken = token
+      response = await sendAudio()
+    }
     if (!response.ok) throw await responseError(response, '语音识别失败')
     const data = await response.json()
-    if (token !== sentToken || signal.aborted) throw new DOMException('Session changed', 'AbortError')
+    if (!sameOwner() || signal.aborted) throw new DOMException('Session changed', 'AbortError')
     if (typeof data.text !== 'string' || !data.text.trim()) throw apiError('没有识别到语音，请再试一次', { status: 502, code: 'invalid_response', eventId: response.headers.get('X-Event-ID') })
     return data.text.trim()
   } catch (problem) {
-    if (signal.aborted || token !== sentToken) throw new DOMException('Request aborted', 'AbortError')
-    throw problem?.eventId ? problem : apiError('语音识别连接失败，请再试或改用文字输入', { code: 'network_error' })
+    if (signal.aborted || (!authCleared && !sameOwner())) throw new DOMException('Request aborted', 'AbortError')
+    throw problem?.eventId || problem?.message === NEED_LOGIN ? problem : apiError('语音识别连接失败，请再试或改用文字输入', { code: 'network_error' })
   } finally {
     clearTimeout(timer)
     signal.removeEventListener('abort', abort)
@@ -353,8 +400,16 @@ async function performApi(path, opts, timing) {
     throw await responseError(res, '后台登录已过期，请重新输入口令', { idempotencyKey })
   }
   if (res.status === 401 && auth && !optionalAuth && retry) {
-    if (token === sentToken) setToken('')
-    if (!token) await reauth({silent})
+    if (token === sentToken) {
+      try {
+        await reauth({ silent })
+      } catch (error) {
+        if (token === sentToken && (error?.status === 401 || error?.message === NEED_LOGIN)) {
+          setToken('')
+        }
+        throw error
+      }
+    }
     return performApi(path, { ...opts, retry: false }, timing)
   }
 
@@ -379,30 +434,34 @@ export function hasToken() {
   return Boolean(token)
 }
 
-// 退出登录：解绑设备密钥 + 清本地状态
+// 退出登录：立即清本地状态，再带超时解绑设备密钥（避免弱网阻塞退出）
 export async function logout() {
-  try { localStorage.setItem('ws_ding_auto_disabled', '1') } catch { /* Explicit logout still completes without storage. */ }
+  writeStorage('ws_ding_auto_disabled', '1')
   sessionRevision++
-  const device = getDeviceSecret()
-  try {
-    await fetch(BASE + '/api/auth/logout', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ device }),
-    })
-  } catch {
-    /* 网络失败也要本地退出 */
-  }
+  const device = getDeviceSecret(false)
   setToken('')
   try {
     localStorage.removeItem(UUID_KEY)
     localStorage.removeItem(DEVICE_KEY)
     localStorage.removeItem('ws_profile')
-    // 注意：不清 ws_admin_token —— 管理员口令与用户登录是两套东西
+    // 注意：不清 ws_admin_session —— 管理员口令与用户登录是两套东西
   } catch {
     /* 忽略 */
   }
   if (reauthHook) reauthHook('', null)
+  if (!device) return
+  try {
+    await fetch(BASE + '/api/auth/logout', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device }),
+      signal: AbortSignal.timeout(5000),
+      keepalive: true,
+      cache: 'no-store',
+    })
+  } catch {
+    /* 网络失败不影响本地退出 */
+  }
 }
 
 // 发起钉钉登录：拿授权地址并跳转

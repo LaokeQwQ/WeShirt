@@ -245,6 +245,7 @@ export function createWebPush(env) {
       try { res = await fetch(subscription.endpoint, { method: 'POST', headers, body, signal: controller.signal, redirect: 'error' }); }
       finally { clearTimeout(timer); }
       const status = res.status;
+      await res.body?.cancel?.().catch?.(() => {});
       if (status >= 200 && status < 300) return { ok: true, status };
       return { ok: false, status, gone: status === 404 || status === 410 };
     } catch (e) {

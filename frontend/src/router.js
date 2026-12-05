@@ -2,7 +2,10 @@
 // 身份只能来自钉钉登录 → 需要「我的数据」的页面加 meta.login，
 // 由全局守卫引导到 /login；看板/大屏/留言板公开可看。
 import { createRouter, createWebHashHistory } from 'vue-router'
-import Board from './views/Board.vue'
+import { getToken } from './api'
+
+// 2D 看板按需加载，避免拖慢默认 3D 首页的主包体积
+const Board = () => import('./views/Board.vue')
 
 // 3D 场景依赖 three（~600KB），按需加载，避免拖慢其他页面
 import Room3D from './views/RoomEntry.vue'
@@ -70,10 +73,12 @@ const router = createRouter({
 // 守卫只读 store 状态，避免每个路由都触发一次网络请求。
 router.beforeEach((to) => {
   if (!to.meta.login) return true
-  // 动态 import 避免 router 与 store 的循环依赖
-  const token = localStorage.getItem('ws_token')
-  const profile = localStorage.getItem('ws_profile')
-  if (token && profile) return true
+  if (getToken()) return true
+  try {
+    const token = localStorage.getItem('ws_token')
+    const profile = localStorage.getItem('ws_profile')
+    if (token && profile) return true
+  } catch { /* 存储不可用时回退到登录页 */ }
   return { path: '/login', query: { to: to.fullPath } }
 })
 

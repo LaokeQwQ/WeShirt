@@ -44,9 +44,9 @@ export function registrationSnapshot(machine, form) {
   }
 }
 
-export function registrationDescription(snapshot) {
+export function registrationDescription(snapshot, now = Date.now()) {
   const { machine, form } = snapshot
-  const remaining = machineRemainingMinutes(machine)
+  const remaining = machineRemainingMinutes(machine, now)
   const timing = form.mode === 'machine'
     ? `按机器计时 · 约 ${remaining} 分钟（程序未提供）`
     : `自己选${machine.kind === 'dryer' ? '时长' : '程序'} · ${machine.kind === 'dryer' ? form.minutes + ' 分钟' : form.program === 'self_clean' ? '桶自洁 6分钟' : form.programLabel || form.minutes + ' 分钟（自定义）'}`
@@ -57,10 +57,10 @@ export function registrationDescription(snapshot) {
   }
 }
 
-export function registrationBody(snapshot) {
+export function registrationBody(snapshot, now = Date.now()) {
   const { machine, form } = snapshot
   if (!machine.id) throw new Error('请先选择机器')
-  if (form.mode === 'machine' && !machineRemainingMinutes(machine)) throw new Error('机器剩余时间已变化，请重新确认或自己选程序')
+  if (form.mode === 'machine' && !machineRemainingMinutes(machine, now)) throw new Error('机器剩余时间已变化，请重新确认或自己选程序')
   if (form.mode !== 'machine') {
     const valid = machine.kind === 'dryer'
       ? Number.isInteger(form.minutes) && form.minutes >= 10 && form.minutes <= 180

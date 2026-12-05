@@ -55,7 +55,8 @@ const busy = ref(false)
 const draft = ref('')
 const messageList = ref(null)
 let timer = null
-let pending = false
+let pendingGen = 0
+let loadGeneration = 0
 let disposed = false
 const templates = [
   { key: 'forgot', label: '衣物还在机器里，提醒来取' },
@@ -69,22 +70,25 @@ function failed(e) {
   else error.value = e?.message || '操作失败，请稍后再试'
 }
 async function load(id = thread.value?.id || props.threadId) {
-  if (!id || pending || disposed) return
-  pending = true
+  if (!id || disposed) return
+  if (pendingGen && pendingGen === loadGeneration) return
+  const gen = ++loadGeneration
+  pendingGen = gen
   try {
     const data = await api(`/api/social/threads/${encodeURIComponent(id)}`)
-    if (disposed || !show.value) return
+    if (disposed || !show.value || gen !== loadGeneration) return
     thread.value = data.thread
     error.value = ''
-  } catch (e) { failed(e) } finally { pending = false }
+  } catch (e) { if (gen === loadGeneration) failed(e) } finally { if (pendingGen === gen) pendingGen = 0 }
 }
-function open() { thread.value = null; error.value = ''; draft.value = ''; show.value = true; if (props.threadId) load(props.threadId) }
-function close() { show.value = false; thread.value = null; draft.value = ''; emit('close') }
+function open() { loadGeneration++; pendingGen = 0; thread.value = null; error.value = ''; draft.value = ''; show.value = true; if (props.threadId) load(props.threadId) }
+function close() { loadGeneration++; pendingGen = 0; show.value = false; thread.value = null; draft.value = ''; emit('close') }
 async function request(template) {
   if (busy.value) return
-  busy.value = true; error.value = ''
+  busy.value = true; error.value = ''; loadGeneration++
   try {
     const data = await api('/api/social/contact', { method: 'POST', body: { toUserId: props.toUserId, machineId: props.machineId || undefined, template } })
+    loadGeneration++
     thread.value = data.thread
     emit('updated')
     if (data.existing) showToast('已打开现有会话')
@@ -93,18 +97,20 @@ async function request(template) {
 }
 async function respond(action) {
   if (busy.value || !thread.value) return
-  busy.value = true
+  busy.value = true; loadGeneration++
   try {
     const data = await api(`/api/social/threads/${thread.value.id}/accept`, { method: 'POST', body: { action } })
+    loadGeneration++
     thread.value = data.thread; error.value = ''; emit('updated')
   } catch (e) { failed(e) } finally { busy.value = false }
 }
 async function send() {
   if (busy.value || !draft.value.trim() || !thread.value) return
-  busy.value = true
+  busy.value = true; loadGeneration++
   try {
     const text = draft.value.trim()
     const data = await api(`/api/social/threads/${thread.value.id}/messages`, { method: 'POST', body: { text } })
+    loadGeneration++
     if (draft.value.trim() === text) draft.value = ''
     thread.value.messages = [...(thread.value.messages || []), data.message].slice(-100)
     error.value = ''; emit('updated')
@@ -115,9 +121,10 @@ async function send() {
 async function block() {
   if (busy.value || !thread.value) return
   try { await showConfirmDialog({ title: '屏蔽此人？', message: '屏蔽后，双方不能再通过协作功能聊天或邀请代取。' }) } catch { return }
-  busy.value = true
+  busy.value = true; loadGeneration++
   try {
     const data = await api(`/api/social/threads/${thread.value.id}/block`, { method: 'POST' })
+    loadGeneration++
     thread.value = data.thread; error.value = ''; emit('updated')
   } catch (e) { failed(e) } finally { busy.value = false }
 }

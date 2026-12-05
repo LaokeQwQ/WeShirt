@@ -221,8 +221,16 @@ export function registerAssistantRoutes(app, { store, env = {}, authenticate, ch
   }
   async function statusFor(user, kind) {
     const catalog = (await getSiteConfig(store)).buildings
-    if (!normalizeDormBuilding(user.dormBuilding, catalog)) throw new AssistantError('building_required', '请先在设置中绑定住宿楼', 409)
-    const result = await getBoard({ userId: user.id, dormBuilding: user.dormBuilding })
+    const { permissions } = await getUserPermissions(store, user, catalog)
+    if (!permissions.assistant.view || !permissions.board.view) throw new AssistantError('forbidden', '当前账号没有查看洗衣房状态的权限', 403)
+    const dorm = normalizeDormBuilding(user.dormBuilding, catalog)
+    if (!dorm) throw new AssistantError('building_required', '请先在设置中绑定住宿楼', 409)
+    const boardScope = permissions.board.viewBuildings
+    const assistantScope = permissions.assistant.viewBuildings
+    if ((boardScope !== null && !boardScope.includes(dorm)) || (assistantScope !== null && !assistantScope.includes(dorm))) {
+      throw new AssistantError('forbidden', '当前住宿楼不在授权查看范围内', 403)
+    }
+    const result = await getBoard({ userId: user.id, dormBuilding: dorm })
     return machineStatus({ ...(result?.board ? result : { board: result }), buildings: catalog }, user, kind)
   }
   async function ownLaundryFor(user, scope) {
@@ -242,8 +250,10 @@ export function registerAssistantRoutes(app, { store, env = {}, authenticate, ch
       })
       .sort((a, b) => Date.parse(b.lifecycle.createdAt) - Date.parse(a.lifecycle.createdAt))
     const scopeBuildings = permissions.tasks.viewBuildings
+    const assistantScope = permissions.assistant.viewBuildings
+    const allowedBuilding = code => (scopeBuildings === null || scopeBuildings.includes(code)) && (assistantScope === null || assistantScope.includes(code))
     const needsLiveTiming = wanted.some(({ task, lifecycle }) => !lifecycle.archived && !task.done && !task.takenAt)
-    const needsBoard = needsLiveTiming || wanted.length > 0 && scopeBuildings !== null
+    const needsBoard = needsLiveTiming || wanted.length > 0 && (scopeBuildings !== null || assistantScope !== null)
     const [result, occupancy, health] = await Promise.all([
       needsBoard ? getBoard({ buildingId: bid }) : null,
       needsLiveTiming ? store.get('occupancy:' + bid, {}) : {},
@@ -257,7 +267,7 @@ export function registerAssistantRoutes(app, { store, env = {}, authenticate, ch
     const asIso = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null
     for (const { task, lifecycle } of wanted) {
       const machine = machines.get(String(task.machineId))
-      if (scopeBuildings !== null && (!machine || !scopeBuildings.includes(resolveMachineDorm(machine, mapping, catalog)))) continue
+      if ((scopeBuildings !== null || assistantScope !== null) && (!machine || !allowedBuilding(resolveMachineDorm(machine, mapping, catalog)))) continue
       const holder = occupancy?.[task.machineId]
       const taken = Boolean(task.done || task.takenAt)
       const current = !taken && !lifecycle.archived && holder?.userId === user.id &&
@@ -430,7 +440,11 @@ export function registerAssistantRoutes(app, { store, env = {}, authenticate, ch
   const authenticateMcp = async c => {
     const origin = c.req.header('origin')
     if (origin && origin !== new URL(c.req.url).origin) throw new AssistantError('forbidden', 'Origin is not allowed', 403)
-    return mcpUserFor(c)
+    const user = await mcpUserFor(c)
+    const catalog = (await getSiteConfig(store)).buildings
+    const { permissions } = await getUserPermissions(store, user, catalog)
+    if (!permissions.assistant.view) throw new AssistantError('forbidden', '当前账号没有使用洗衣助手的权限', 403)
+    return user
   }
   app.get('/api/mcp', async c => {
     try {

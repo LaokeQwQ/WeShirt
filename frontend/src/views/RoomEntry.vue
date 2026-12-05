@@ -1,5 +1,5 @@
 <template>
-  <div class="room-entry" @weshirt-room-failure="onRoomFailure" @webglcontextlost.capture="onContextLost">
+  <div class="room-entry" @weshirt-room-failure="onRoomFailure">
     <component :is="room" v-if="room && !failure" :key="attempt" />
     <main v-else class="room-start" aria-live="polite">
       <van-nav-bar title="3D 洗衣房" />
@@ -51,7 +51,6 @@ const session = createRoomLoadSession({
 function retry() { eventId.value = ''; attempt.value++; session.start() }
 function reload() { location.reload() }
 function onRoomFailure(event) { session.fail(event.detail?.reason) }
-function onContextLost(event) { event.preventDefault(); session.fail('context_lost') }
 onErrorCaptured((error) => {
   eventId.value = reportClientError(error, { kind: 'vue' }).eventId
   session.fail('render_failed')

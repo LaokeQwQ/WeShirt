@@ -1,4 +1,4 @@
-import { verifyAdminSession, verifyRequestUser } from '../packages/core/auth.js'
+import { timingSafeEqual, verifyAdminSession, verifyRequestUser } from '../packages/core/auth.js'
 import { getUserPermissions } from '../packages/core/permissions.js'
 import { getSiteConfig } from './site.js'
 
@@ -17,7 +17,7 @@ export async function machineAdminRules(c, { store, env = {}, authorize, mode })
     if (!await authorize(c)) deny('需要机器管理权限')
     const expected = String(env.ADMIN_TOKEN || '').trim(), token = c.req.header('x-admin-token') || c.req.query('token')
     if (expected.length >= 8 && token) {
-      if (token === expected) return null
+      if (timingSafeEqual(token, expected)) return null
       const payload = await verifyAdminSession(token, env.AUTH_SECRET || '').catch(() => null)
       if (payload && !payload.accessCodeId) return null
     }

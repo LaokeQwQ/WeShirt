@@ -211,13 +211,14 @@ export function createRelayServer(config, { readState = createStateReader(config
   }
 }
 
-export function attachRelayServer(server, config, { readState, paths = ['/', '/channel'], host } = {}) {
+export function attachRelayServer(server, config, { readState, paths = ['/', '/channel'], host, maxSessions = 8 } = {}) {
+  const sessionLimit = Number.isInteger(maxSessions) && maxSessions > 0 ? maxSessions : 8
   const sessions = new Set()
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME, perMessageDeflate: false, handleProtocols: protocols => protocols.has(PROTOCOL) ? PROTOCOL : false })
   const upgrade = (req, socket, head) => {
     const protocols = String(req.headers['sec-websocket-protocol'] || '').split(',').map(v => v.trim())
     if (!paths.includes(req.url) || host && req.headers.host?.toLowerCase() !== host ||
-      !config.origins.has(req.headers.origin) || !protocols.includes(PROTOCOL) || sessions.size >= 8) {
+      !config.origins.has(req.headers.origin) || !protocols.includes(PROTOCOL) || sessions.size >= sessionLimit) {
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
       return
     }

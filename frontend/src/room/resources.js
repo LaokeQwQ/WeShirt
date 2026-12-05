@@ -6,6 +6,7 @@ export function mergeStaticEnvironment(scene, excluded = [], { shareMaterials = 
   const exclusions = new Set(excluded.filter(Boolean))
   const groups = new Map()
   const materials = new Map()
+  const replacedMaterials = new Set()
   scene.updateMatrixWorld(true)
   scene.traverse((object) => {
     if (!object.isMesh || !object.visible || !object.geometry || Array.isArray(object.material) || object.material.transparent) return
@@ -17,8 +18,12 @@ export function mergeStaticEnvironment(scene, excluded = [], { shareMaterials = 
       delete properties.uuid; delete properties.name
       const signature = JSON.stringify(properties)
       const shared = materials.get(signature)
-      if (shared && shared !== object.material) object.material = shared
-      else materials.set(signature, object.material)
+      if (shared && shared !== object.material) {
+        replacedMaterials.add(object.material)
+        object.material = shared
+      } else {
+        materials.set(signature, object.material)
+      }
     }
     const attributes = Object.entries(object.geometry.attributes).map(([name, attr]) => `${name}:${attr.itemSize}`).sort().join(',')
     const key = `${object.material.uuid}:${attributes}:${object.castShadow}:${object.receiveShadow}`
@@ -45,8 +50,14 @@ export function mergeStaticEnvironment(scene, excluded = [], { shareMaterials = 
     for (const mesh of meshes) { detached.add(mesh.geometry); mesh.removeFromParent() }
     savedCalls += meshes.length - 1
   }
-  scene.traverse((object) => detached.delete(object.geometry))
+  scene.traverse((object) => {
+    detached.delete(object.geometry)
+    for (const material of Array.isArray(object.material) ? object.material : [object.material]) {
+      if (material) replacedMaterials.delete(material)
+    }
+  })
   for (const geometry of detached) geometry.dispose()
+  for (const material of replacedMaterials) material.dispose()
   return savedCalls
 }
 

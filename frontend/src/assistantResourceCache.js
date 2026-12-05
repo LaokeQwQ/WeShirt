@@ -18,7 +18,8 @@ export function createAssistantResourceCache({ request, now = Date.now }) {
   function publish(key, value) {
     if (!owner || !credential) return
     revisions.set(key, (revisions.get(key) || 0) + 1)
-    Object.assign(state[key], { data: clone(value), error: '', updatedAt: now() })
+    pending.delete(key)
+    Object.assign(state[key], { data: clone(value), loading: false, error: '', updatedAt: now() })
   }
   function read(key, { force = false } = {}) {
     if (!ASSISTANT_RESOURCES.includes(key) || !owner || !credential) return Promise.resolve(null)

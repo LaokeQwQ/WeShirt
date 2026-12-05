@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
-import { ref, computed } from 'vue'
+import { ref, reactive, computed } from 'vue'
+import { parse, compileScript, compileTemplate } from '@vue/compiler-sfc'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { DORM_BUILDINGS } from '../packages/core/buildings.js'
 
@@ -11,6 +12,24 @@ function evaluate(source, bindings, returned) {
 }
 const adminSource = await readFile(new URL('../frontend/src/views/Admin.vue', import.meta.url), 'utf8')
 const telemetrySource = await readFile(new URL('../frontend/src/components/AdminTelemetry.vue', import.meta.url), 'utf8')
+const adminDefaults = () => ({
+  ref, reactive, computed, defineAsyncComponent: (fn) => fn,
+  onMounted() {}, onUnmounted() {}, onBeforeRouteLeave() {},
+  useDormStore: () => ({ buildings: DORM_BUILDINGS }),
+  showToast() {}, showConfirmDialog: async () => {},
+  getAdminSession() {}, setAdminSession() {}, clearAdminSession() {}, DORM_BUILDINGS,
+})
+
+test('管理页脚本模板可编译且子面板按折叠延迟挂载', () => {
+  for (const [filename, source] of [['Admin.vue', adminSource], ['AdminTelemetry.vue', telemetrySource]]) {
+    const { descriptor, errors } = parse(source, { filename })
+    assert.deepEqual(errors, [], filename)
+    const script = compileScript(descriptor, { id: filename })
+    assert.deepEqual(compileTemplate({ source: descriptor.template.content, filename, id: filename, compilerOptions: { bindingMetadata: script.bindings } }).errors, [], filename)
+  }
+  assert.match(adminSource, /<AdminAnnouncements v-if="openedPanels\.announcements" \/>/)
+  assert.match(adminSource, /defineAsyncComponent\(\(\) => import\('\.\.\/components\/AdminAnnouncements\.vue'\)\)/)
+})
 
 test('管理页返回在直达和登录回跳后都离开后台，不依赖浏览器上一页', async () => {
   for (const loggedIn of [false, true]) for (const previous of [null, '/login?to=/admin', '/admin/users']) {
@@ -18,9 +37,8 @@ test('管理页返回在直达和登录回跳后都离开后台，不依赖浏�
     if (previous) await router.push(previous)
     await router.push('/admin')
     const admin = evaluate(adminSource, {
-      ref, computed, onMounted() {}, onUnmounted() {}, onBeforeRouteLeave() {},
+      ...adminDefaults(),
       useRouter: () => router, useUserStore: () => ({ isLoggedIn: loggedIn }),
-      showToast() {}, showConfirmDialog: async () => {}, getAdminSession() {}, setAdminSession() {}, clearAdminSession() {}, DORM_BUILDINGS,
       api: async () => ({}),
     }, '({ goBack })')
     await admin.goBack()
@@ -28,24 +46,24 @@ test('管理页返回在直达和登录回跳后都离开后台，不依赖浏�
   }
 })
 
-test('钉钉角色账号无需口令会话即可进入后台，退出后迟到请求不能恢复后台', async () => {
+test('钉钉角色账号无需口令会话即可进入后台，加载账号池，退出后迟到请求不能恢复后台', async () => {
   let delay = false
   const pending = []
   const calls = []
   const admin = evaluate(adminSource, {
-    ref, computed, onMounted() {}, onUnmounted() {}, onBeforeRouteLeave() {},
-    useRouter: () => ({}), useUserStore: () => ({ isLoggedIn: true }), showToast() {}, showConfirmDialog: async () => {},
-    getAdminSession() {}, setAdminSession() {}, clearAdminSession() {}, DORM_BUILDINGS,
+    ...adminDefaults(),
+    useRouter: () => ({}), useUserStore: () => ({ isLoggedIn: true }),
     api: (path, opts) => {
       calls.push({ path, opts })
-      const data = path === '/api/admin/status' ? { board: { floors: [] } } : { rows: [], mapping: {} }
+      const data = path === '/api/admin/status' ? { board: { floors: [] } } : path === '/api/admin/accounts' ? { accounts: [{ index: 1, label: '主号' }] } : { rows: [], mapping: {} }
       return delay && path !== '/api/admin/notify-check' ? new Promise((resolve) => pending.push(() => resolve(data))) : Promise.resolve(data)
     },
-  }, '({ useAccount, load, lock, authed, status, adminToken, accountMode })')
+  }, '({ useAccount, load, lock, authed, status, adminToken, accountMode, accounts })')
   await admin.useAccount()
   assert.equal(admin.adminToken.value, '')
   assert.equal(admin.accountMode.value, true)
   assert.equal(admin.authed.value, true)
+  assert.equal(admin.accounts.value.length, 1, 'account mode must also load upstream accounts pool')
   for (const { opts } of calls.filter(({ path }) => path === '/api/admin/status' || path === '/api/admin/machines')) assert.equal(opts.auth, 'optional', 'request must carry the existing user Bearer')
   delay = true
   const late = admin.load()
@@ -61,9 +79,8 @@ test('后台刷新保留未保存绑定，服务器变化时提示冲突，重�
   let mapping = { '1': 'one' }
   let writes = 0
   const admin = evaluate(adminSource, {
-    ref, computed, onMounted() {}, onUnmounted() {}, onBeforeRouteLeave() {},
-    useRouter: () => ({}), useUserStore: () => ({}), showToast() {}, showConfirmDialog: async () => {},
-    getAdminSession() {}, setAdminSession() {}, clearAdminSession() {}, AdminTelemetry: {}, DORM_BUILDINGS,
+    ...adminDefaults(),
+    useRouter: () => ({}), useUserStore: () => ({}), AdminTelemetry: {},
     api: async (path, opts) => {
       if (opts?.method === 'POST') { writes++; return { mapping } }
       if (path === '/api/admin/status') return { board: { floors: [] } }
@@ -90,12 +107,17 @@ test('后台刷新保留未保存绑定，服务器变化时提示冲突，重�
   assert.equal(writes, 0)
 })
 
-test('遥测快速切换楼栋时迟到响应不能覆盖当前筛选，错误保留最后结果', async () => {
+test('遥测快速切换楼栋时迟到响应不能覆盖当前筛选，错误保留最后结果，画质名称与3D一致', async () => {
   const pending = []
   const telemetry = evaluate(telemetrySource, {
-    ref, computed, onMounted() {}, onUnmounted() {}, DORM_BUILDINGS, dormBuildingName: (code) => code,
+    ref, computed, onMounted() {}, onUnmounted() {},
+    useDormStore: () => ({ buildings: [{ code: 'custom', name: '自定义楼' }] }),
+    DORM_BUILDINGS, dormBuildingName: (code, catalog) => catalog?.find((b) => b.code === code)?.name || code,
     api: (path) => new Promise((resolve, reject) => pending.push({ path, resolve, reject })),
-  }, '({ load, dorm, days, data, error, loading })')
+  }, '({ load, dorm, days, data, error, loading, buildings, buildingName, qualityName })')
+  assert.deepEqual(telemetry.buildings.value, [{ code: 'custom', name: '自定义楼' }])
+  assert.equal(telemetry.buildingName('custom'), '自定义楼')
+  assert.deepEqual([telemetry.qualityName('low'), telemetry.qualityName('mid'), telemetry.qualityName('high')], ['省电', '均衡', '清晰'])
   const first = telemetry.load()
   telemetry.dorm.value = 'liuyuan'
   const second = telemetry.load()

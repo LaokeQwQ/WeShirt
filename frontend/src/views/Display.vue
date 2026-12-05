@@ -20,7 +20,7 @@
     <div v-if="error" class="d-status">{{ sourceBoard ? '刷新失败，暂时显示上次数据' : '暂时无法读取机器数据' }} <button @click="load(true)">重试</button></div>
     <div v-else-if="sourceBoard?.freshness?.layoutOnly" class="d-status">暂时无法确认机器状态，当前仅显示机位 <button @click="load(true)">重新检查</button></div>
     <div v-else-if="sourceBoard?.freshness?.syncFailed" class="d-status">最近一次同步未成功，显示上次有效数据 <button @click="load(true)">重新检查</button></div>
-    <div v-else-if="staleMinutes >= 3" class="d-status">数据已 {{ staleMinutes }} 分钟未更新，请以现场为准</div>
+    <div v-else-if="staleMinutes >= 3" class="d-status">数据已 {{ formatStaleAge(staleMinutes) }}未更新，请以现场为准</div>
     <div v-else-if="sourceBoard && !floors.length" class="d-status">这栋楼暂无机器数据</div>
     <!-- 各楼层机器大色块 -->
     <div class="d-floors">
@@ -45,7 +45,7 @@
 
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from 'vue'
-import { filterDormFloors, boardAgeMinutes } from '../boardQuery'
+import { filterDormFloors, boardAgeMinutes, formatStaleAge } from '../boardQuery'
 import { useDormBoard } from '../useDormBoard'
 import { useDormStore } from '../stores/dorm'
 import { platformNow } from '../platformClock'
@@ -67,16 +67,28 @@ const clock = ref('')
 let clockTimer
 // 状态 -> 颜色类
 function stateClass(s) {
-  return ({ idle: 'idle', occupied: 'occupied', faulty: 'faulty' })[s] || 'unknown'
+  return ({ idle: 'idle', occupied: 'occupied', abnormal: 'occupied', faulty: 'faulty' })[s] || 'unknown'
 }
 // 每秒刷新时钟
 function tickClock() {
   now.value = Date.now()
   clock.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
 }
+function stopClock() { clearInterval(clockTimer); clockTimer = null }
+function startClock() {
+  stopClock()
+  if (document.visibilityState === 'visible') {
+    tickClock()
+    clockTimer = setInterval(tickClock, 1000)
+  }
+}
+function onVisible() {
+  if (document.visibilityState === 'visible') startClock()
+  else stopClock()
+}
 
-onMounted(() => { tickClock(); clockTimer = setInterval(tickClock, 1000) })
-onUnmounted(() => clearInterval(clockTimer))
+onMounted(() => { startClock(); document.addEventListener('visibilitychange', onVisible) })
+onUnmounted(() => { stopClock(); document.removeEventListener('visibilitychange', onVisible) })
 </script>
 
 <style scoped>

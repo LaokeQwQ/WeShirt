@@ -148,3 +148,132 @@ test('VPS serves web and an authenticated same-origin WebSocket while manual mod
     assert.equal((await disconnect)[0], 1001)
   } finally { socket.terminate() }
 })
+
+test('scheduler watchdog breaks hung sync, destroys locked client, self-heals next tick, and alerts on stuck locks', { timeout: 10000 }, async () => {
+  const warnings = []
+  const releasedErrors = []
+  let runs = 0
+  const recovered = Promise.withResolvers()
+  const mockDatabase = {
+    async connect() {
+      const client = new EventEmitter()
+      client.query = async () => ({ rows: [{ acquired: true }] })
+      client.release = err => { releasedErrors.push(err ?? null) }
+      return client
+    },
+  }
+  const stop = startVpsScheduler({
+    database: mockDatabase, intervalMs: 25, timeoutMs: 40, onError: code => warnings.push(code),
+    async sync() {
+      runs += 1
+      if (runs === 1) return new Promise(() => {}) // hangs forever
+      recovered.resolve()
+    },
+  })
+  await recovered.promise
+  await stop()
+  assert.ok(warnings.includes('scheduled_sync_timeout'))
+  assert.ok(releasedErrors[0] instanceof Error, 'hung tick must destroy lock-holding client')
+  assert.equal(releasedErrors[1], null, 'subsequent tick releases cleanly after recovery')
+  assert.equal(stop.getStats().timeouts, 1)
+  assert.equal(stop.getStats().consecutiveFailures, 0)
+
+  // Repeated contention alerts at threshold and resets once lock is acquired.
+  const lockAlerts = []
+  let attempts = 0
+  const acquiredOnce = Promise.withResolvers()
+  const contendedDb = {
+    async connect() {
+      const client = new EventEmitter()
+      const idx = attempts++
+      client.query = async sql => ({ rows: [{ acquired: idx >= 3 && sql.includes('pg_try_') }] })
+      client.release = () => {}
+      return client
+    },
+  }
+  const stopContended = startVpsScheduler({
+    database: contendedDb, intervalMs: 15, timeoutMs: 200, skipAlertThreshold: 3,
+    onError: code => lockAlerts.push(code),
+    async sync() { acquiredOnce.resolve() },
+  })
+  await acquiredOnce.promise
+  await stopContended()
+  assert.ok(lockAlerts.includes('scheduled_sync_lock_stuck'))
+  assert.equal(stopContended.getStats().totalSkips, 3)
+  assert.equal(stopContended.getStats().consecutiveSkips, 0)
+
+  // Lock query failure destroys client rather than returning a potentially locked session.
+  const lockFailReleases = []
+  const lockFailDone = Promise.withResolvers()
+  const failingDb = {
+    async connect() {
+      const client = new EventEmitter()
+      client.query = async () => { throw new Error('lock_query_timeout') }
+      client.release = err => { lockFailReleases.push(err); lockFailDone.resolve() }
+      return client
+    },
+  }
+  const stopFail = startVpsScheduler({ database: failingDb, intervalMs: 60000, onError: () => {}, async sync() {} })
+  await lockFailDone.promise
+  await stopFail()
+  assert.ok(lockFailReleases[0] instanceof Error)
+})
+
+test('VPS exposes non-sensitive /api/health sync diagnostics, supports >8 WS sessions, and avoids PG lease writes', { timeout: 10000 }, async t => {
+  const staticRoot = await mkdtemp(join(tmpdir(), 'weshirt-vps-ws-'))
+  await writeFile(join(staticRoot, 'index.html'), '<title>VPS WS fixture</title>')
+  await storage.store.put('user:vps-ws', { id: 'vps-ws', nick: 'WSUser' })
+  assert.throws(() => loadVpsRuntime({ AUTH_SECRET: authSecret, WESHIRT_PUBLIC_ORIGIN: origin, WESHIRT_WS_MAX_SESSIONS: '0' }), /ws_max_sessions_invalid/)
+  const runtime = loadVpsRuntime({
+    AUTH_SECRET: authSecret, HAIER_MODE: 'mock', WESHIRT_PUBLIC_ORIGIN: origin,
+    WESHIRT_SYNC_INTERVAL_SECONDS: '0', WESHIRT_WS_MAX_SESSIONS: '16', BUILDING_ID: 'fixturews',
+  })
+  assert.equal(runtime.wsMaxSessions, 16)
+  const leaseWrites = []
+  const wrappedStore = {
+    ...storage.store,
+    put: async (key, value) => {
+      if (String(key).startsWith('community:ws-lease:')) leaseWrites.push(key)
+      return storage.store.put(key, value)
+    },
+  }
+  const service = startVpsService({
+    runtime, storage: { ...storage, store: wrappedStore }, staticRoot,
+    database: { async end() {} }, hostname: '127.0.0.1', port: 0,
+  })
+  t.after(async () => { await service.close(); await rm(staticRoot, { recursive: true, force: true }) })
+  await once(service.server, 'listening')
+  const port = service.server.address().port
+
+  const healthRes = await http(port, '/api/health')
+  assert.equal(healthRes.status, 200)
+  const health = JSON.parse(healthRes.body)
+  assert.equal(health.ok, true)
+  assert.equal(health.mode, 'mock')
+  assert.equal(typeof health.sync, 'object')
+  assert.equal(typeof health.sync.stale, 'boolean')
+  assert.equal(typeof health.sync.syncFailed, 'boolean')
+  assert.ok(!healthRes.body.includes(authSecret))
+
+  // Verify >8 concurrent WebSocket upgrades are accepted (default VPS cap is 256, here 16).
+  const sockets = []
+  try {
+    for (let i = 0; i < 10; i++) {
+      const ws = new WebSocket('ws://127.0.0.1:' + port + '/channel', 'weshirt.channel.v1', { origin, headers: { Host: host } })
+      await once(ws, 'open')
+      sockets.push(ws)
+    }
+    const token = await issueToken('vps-ws', authSecret)
+    const cfg = JSON.parse((await http(port, '/api/messages/realtime?channel=public', { authorization: 'Bearer ' + token })).body)
+    assert.equal(cfg.enabled, true)
+    assert.equal(cfg.expiresIn, 120000)
+    assert.ok(Number.isFinite(Date.parse(cfg.serverNow)))
+    const ready = once(sockets[0], 'message')
+    sockets[0].send(JSON.stringify({ type: 'authenticate', ticket: cfg.ticket }))
+    const [frame] = await ready
+    assert.equal(JSON.parse(frame).type, 'ready')
+    assert.deepEqual(leaseWrites, [], 'in-process VPS relay must not write WS leases to PostgreSQL')
+  } finally {
+    for (const ws of sockets) ws.terminate()
+  }
+})

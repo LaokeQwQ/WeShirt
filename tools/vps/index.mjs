@@ -27,9 +27,15 @@ export function loadVpsRuntime(platform) {
   const wsSecret = platform.COMMUNITY_WS_GATEWAY_SECRET || createHmac('sha256', platform.AUTH_SECRET)
     .update('weshirt-vps-channel-v1').digest('hex')
   if (wsSecret.length < 32) throw new Error('channel_secret_invalid')
+  const rawMaxSessions = platform.WESHIRT_WS_MAX_SESSIONS ?? '256'
+  const wsMaxSessions = Number(rawMaxSessions)
+  if (!/^\d{1,4}$/.test(String(rawMaxSessions)) || wsMaxSessions < 1 || wsMaxSessions > 4096) {
+    throw new Error('ws_max_sessions_invalid')
+  }
   return {
     origin,
     intervalMs: Number(seconds) * 1000,
+    wsMaxSessions,
     env: {
       ...platform,
       PUBLIC_BOARD_READ_URL: '',
@@ -40,24 +46,38 @@ export function loadVpsRuntime(platform) {
   }
 }
 
-export function startVpsService({ runtime, database, storage, staticRoot, port, hostname, onError = report }) {
-  const { origin, env, intervalMs } = runtime
-  const service = serveCloudBaseRun({ env, staticRoot, storage, refreshOnRequest: false, onError }, { hostname, port })
+export function startVpsService({ runtime, database, storage, staticRoot, port, hostname, onError = report, syncTimeoutMs = 90_000 }) {
+  const { origin, env, intervalMs, wsMaxSessions = 256 } = runtime
+  let stop
+  let closing
+  const serviceEnv = {
+    ...env,
+    __VPS_IN_PROCESS__: true,
+    __SYNC_DIAGNOSTICS__: () => stop?.getStats?.() || null,
+  }
+  const service = serveCloudBaseRun({ env: serviceEnv, staticRoot, storage, refreshOnRequest: false, onError }, { hostname, port })
   // Give the relay the same API request path as remote clients, with no HTTP
   // round trip through Caddy or the public domain.
   const relay = attachRelayServer(service.server, { origins: new Set([origin.origin]) }, {
-    host: origin.host, paths: ['/channel'],
+    host: origin.host, paths: ['/channel'], maxSessions: wsMaxSessions,
     readState: createStateReader(origin.origin, { fetchImpl: (url, init) => service.fetch(new Request(url, init)) }),
   })
-  let stop
-  let closing
-  service.server.once('listening', () => {
-    if (closing) return
-    stop = startVpsScheduler({ database, intervalMs, onError, sync: async () => {
-      const result = await runSync(env, storage.store, { mobileAtomicStore: storage.atomicStore })
-      if (result.error) onError('scheduled_sync_upstream_failed')
-    } })
-  })
+  const startScheduler = () => {
+    if (closing || stop) return
+    stop = startVpsScheduler({
+      database, intervalMs, onError, timeoutMs: syncTimeoutMs + 10_000,
+      sync: async signal => {
+        const result = await runSync(serviceEnv, storage.store, {
+          mobileAtomicStore: storage.atomicStore,
+          timeoutMs: syncTimeoutMs,
+          signal,
+        })
+        if (result.error) onError('scheduled_sync_upstream_failed')
+      },
+    })
+  }
+  if (service.server.listening) startScheduler()
+  else service.server.once('listening', startScheduler)
   return {
     server: service.server,
     close() {
@@ -97,7 +117,7 @@ async function main() {
     process.once('SIGTERM', shutdown)
   } catch (error) {
     const startupCodes = ['vps_sync_interval_invalid', 'auth_secret_invalid', 'public_origin_invalid', 'channel_secret_invalid',
-      'port_invalid', 'listen_host_invalid', 'database_url_invalid', 'database_role_invalid', 'database_migrations_missing']
+      'ws_max_sessions_invalid', 'port_invalid', 'listen_host_invalid', 'database_url_invalid', 'database_role_invalid', 'database_migrations_missing']
     report(startupCodes.includes(error?.message) ? error.message : 'startup_failed')
     await database?.end()
     process.exitCode = 1

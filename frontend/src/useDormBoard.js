@@ -45,6 +45,7 @@ export function useDormBoard(dorm) {
   function onResume() { if (!document.hidden) { load(true); schedule() } }
   function onPageShow(event) { if (event.persisted) onResume() }
   function startClock() {
+    clearInterval(clock)
     if (document.hidden) return
     now.value = Date.now()
     clock = setInterval(() => { now.value = Date.now() }, 5000)

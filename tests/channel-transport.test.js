@@ -49,3 +49,31 @@ test('hidden pages close the connection and resume with current auth; stale conf
     visible = true; transport.visibilityChanged(); await tick(); assert.equal(sockets.length, 2)
   } finally { transport.stop() }
 })
+
+test('ticket TTL prefers server expiresIn / serverNow over skewed client clocks and adds reconnect jitter', async () => {
+  const { sockets, Socket } = fakeSockets()
+  const delays = []
+  const setTimer = (fn, ms) => { delays.push(ms); return delays.length }
+  const clearTimer = () => {}
+  const transport = createChannelTransport({
+    configure: async () => ({
+      enabled: true, url: 'wss://gateway.example.test', protocol: 'weshirt.channel.v1',
+      ticket: 't', expiresIn: 45000, serverNow: '2026-01-01T00:00:00Z',
+      // Client clock is intentionally skewed by +10 minutes; expiresIn must still yield 40s refresh timer
+      expiresAt: Date.parse('2026-01-01T00:00:45Z'),
+    }),
+    refresh() {}, WebSocketImpl: Socket, visible: () => true,
+    now: () => Date.parse('2026-01-01T00:10:00Z'),
+    setTimer, clearTimer, random: () => 1,
+  })
+  try {
+    transport.start('guiyuan'); await tick()
+    assert.equal(sockets.length, 1)
+    sockets[0].open()
+    // Expiry timer should be 45_000 - 5_000 = 40_000ms (not clamped down to 5_000ms by clock skew)
+    assert.equal(delays.includes(40000), true)
+    // Closing triggers reconnect with +20% jitter (random=1 -> 3000 * 1.2 = 3600ms)
+    sockets[0].close()
+    assert.equal(delays.at(-1), 3600)
+  } finally { transport.stop() }
+})

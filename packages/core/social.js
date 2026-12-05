@@ -274,7 +274,7 @@ export function createSocialService({ store, env = {}, getBoard, notify = async 
     const ids = array(await read(`social:pickups:${uid}`, []))
     const records = (await Promise.all(ids.map((value) => read(`social:pickup:${value}`)))).filter((r) => r && (r.ownerId === uid || r.friendId === uid)).sort((a, b) => b.createdAt.localeCompare(a.createdAt))
     const views = await Promise.all(records.map((record) => pickupView(uid, record)))
-    return { received: views.filter((v) => v.direction === 'received'), sent: views.filter((v) => v.direction === 'sent') }
+    return { serverNow: iso(), received: views.filter((v) => v.direction === 'received'), sent: views.filter((v) => v.direction === 'sent') }
   }
   async function respondPickup(uid, pickupId, action) {
     const changed = await mutate(store, async () => {

@@ -52,7 +52,7 @@
               <span class="hint text-dim">发送时，照片会传给当前模型识别。</span>
               <button type="button" class="text-button" :disabled="sending" @click="removePhoto">移除照片</button>
             </aside>
-            <textarea id="assistant-input" v-model="input" rows="1" maxlength="1000" :disabled="!canChat || sending" placeholder="问问洗衣助手…" @keydown.ctrl.enter.prevent="send" @keydown.meta.enter.prevent="send" />
+            <textarea id="assistant-input" ref="inputEl" v-model="input" rows="1" maxlength="1000" :disabled="!canChat || sending" placeholder="问问洗衣助手…" @input="resizeInput" @keydown.ctrl.enter.prevent="send" @keydown.meta.enter.prevent="send" />
             <p v-if="photoError" class="composer-notice error" role="alert">{{ photoError }}</p>
             <p v-else-if="preparingPhoto" class="composer-notice text-dim" role="status">正在处理照片…</p>
             <p v-if="recording || transcribing" class="composer-notice text-dim" role="status">{{ recording ? '正在录音，最多 30 秒。' : '正在识别语音…' }}{{ voiceDescription }}</p>
@@ -117,7 +117,7 @@ import assistantRecordingWorkletUrl from '../assistantRecordingWorklet.js?url&no
 const userStore = useUserStore(), resources = assistantData.state
 const status = ref(null), messages = ref([]), input = ref(''), error = ref('')
 const deepThink = ref(false), refusal = ref('')
-const loading = ref(false), sending = ref(false), clearing = ref(false), messageList = ref(null)
+const loading = ref(false), sending = ref(false), clearing = ref(false), messageList = ref(null), inputEl = ref(null)
 const contextInfo = ref(null)
 const draftTurn = ref(null), partialTurn = ref(null)
 const streamText = ref('')
@@ -132,9 +132,9 @@ let activeMic = null
 let deltaFrame = 0
 let photoRevision = 0
 let conversationId = crypto.randomUUID()
-const sessionIdentity = {id:userStore.user?.id,token:userStore.token}
-function currentSession(){return alive && userStore.ready && userStore.isLoggedIn && sessionIdentity.id===userStore.user?.id && sessionIdentity.token===userStore.token}
-watch(() => [userStore.ready,userStore.user?.id,userStore.token], () => {
+const sessionIdentity = { id: userStore.user?.id }
+function currentSession() { return alive && userStore.ready && userStore.isLoggedIn && sessionIdentity.id === userStore.user?.id }
+watch(() => [userStore.ready, userStore.isLoggedIn, userStore.user?.id], () => {
   if (currentSession()) return
   activeRequest?.abort(); activeRequest = null
   stopVoice()
@@ -144,7 +144,10 @@ watch(() => [userStore.ready,userStore.user?.id,userStore.token], () => {
   resetStreamText()
   sending.value = false; draftTurn.value = null; partialTurn.value = null
   status.value = null; messages.value = []; input.value = ''; contextInfo.value = null; error.value = ''
-}, {flush:'sync'})
+}, { flush: 'sync' })
+watch(() => userStore.token, () => {
+  if (currentSession() && !resources.status.data && !resources.status.loading) void loadResource('status')
+})
 const hour = new Date().getHours()
 const greeting = computed(() => {
   const nick = userStore.user?.nick?.trim()
@@ -153,7 +156,24 @@ const greeting = computed(() => {
 const welcomeQuestions = ['今天想问点啥？', '今天想聊点什么？', '今天有什么想法？', '有什么我可以帮忙的？']
 const welcomeQuestion = welcomeQuestions[Math.floor(Math.random() * welcomeQuestions.length)]
 const showWelcome = computed(() => !messages.value.length && !draftTurn.value && !partialTurn.value)
-const suspended = computed(() => Date.parse(status.value?.blockedUntil || '') > Date.now())
+const clock = ref(Date.now())
+let suspendTimer = null
+const suspended = computed(() => Date.parse(status.value?.blockedUntil || '') > clock.value)
+watch(() => status.value?.blockedUntil, (until) => {
+  clearTimeout(suspendTimer)
+  suspendTimer = null
+  const ms = Date.parse(until || '') - Date.now()
+  if (Number.isFinite(ms) && ms > 0 && ms <= 2147483647) {
+    suspendTimer = setTimeout(() => { clock.value = Date.now() }, ms + 250)
+  }
+}, { immediate: true })
+function resizeInput() {
+  const el = inputEl.value
+  if (!el || (typeof window.CSS?.supports === 'function' && window.CSS.supports('field-sizing', 'content'))) return
+  el.style.height = 'auto'
+  el.style.height = Math.min(el.scrollHeight, Math.round((window.innerHeight || 800) * 0.24)) + 'px'
+}
+watch(input, () => nextTick(resizeInput))
 const canChat = computed(() => !!(userStore.ready && userStore.isLoggedIn && status.value?.ready && status.value?.dormBuilding && !suspended.value))
 const voiceBusy = computed(() => recording.value || transcribing.value)
 const photoAvailable = computed(() => status.value?.ready === true && status.value.imageInputReady !== false)
@@ -258,7 +278,10 @@ async function scrollMessages({ follow = false } = {}) {
   await nextTick()
   if (messageList.value) messageList.value.scrollTop = messageList.value.scrollHeight
 }
-watch(() => resources.status.data, value => { status.value = currentSession() ? value : null }, { immediate: true, flush: 'sync' })
+watch(() => resources.status.data, value => {
+  if (!currentSession()) { status.value = null; return }
+  if (value) status.value = value
+}, { immediate: true, flush: 'sync' })
 watch(() => resources.status.loading, value => { loading.value = value }, {immediate:true})
 watch(() => resources.status.error, value => { error.value = value }, {immediate:true})
 async function loadResource(key, force = false) {
@@ -343,6 +366,8 @@ onMounted(() => {
 })
 onUnmounted(() => {
   alive = false
+  clearTimeout(suspendTimer)
+  suspendTimer = null
   activeRequest?.abort()
   activeRequest = null
   resetStreamText()

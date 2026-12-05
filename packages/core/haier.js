@@ -155,12 +155,18 @@ function isRetryable(err) {
   return /timeout|network|fetch failed|ECONN|socket/i.test(m)
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const sleep = (ms, signal) => new Promise((resolve, reject) => {
+  if (signal?.aborted) { reject(new Error('HAIER aborted')); return }
+  const onAbort = () => { clearTimeout(timer); reject(new Error('HAIER aborted')) }
+  const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve() }, ms)
+  timer.unref?.()
+  signal?.addEventListener('abort', onAbort, { once: true })
+})
 
 // 统一请求：code!==0 / 非 2xx / 非 JSON 都抛错，交给调用方保留旧状态
 // 错误文案带上「方法 + 路径 + 状态码」：只写 "HAIER HTTP 405" 时根本没法判断
 // 是哪个端点出的问题（历史上排查过一次，只能靠猜）。
-async function requestJson(url, { method = 'GET', headers, body, timeoutMs = 15000, retries = 2, authFirst = false, fetchImpl = globalThis.fetch } = {}) {
+async function requestJson(url, { method = 'GET', headers, body, timeoutMs = 15000, deadline = 0, retries = 2, authFirst = false, fetchImpl = globalThis.fetch, signal = null } = {}) {
   const path = (() => {
     try {
       const u = new URL(url)
@@ -183,11 +189,24 @@ async function requestJson(url, { method = 'GET', headers, body, timeoutMs = 150
   let usedIdx = 0
   let attempts = 0
 
+  const remainingMs = () => {
+    if (signal?.aborted) throw new Error(`HAIER aborted ${method} ${path}`)
+    if (!deadline) return timeoutMs
+    const left = deadline - Date.now()
+    if (left <= 0) throw new Error(`HAIER timeout ${method} ${path}`)
+    return Math.min(timeoutMs, left)
+  }
+
   // 每次重试/切换身份都有独立的期限，且包含响应体读取。
   const send = async (requestHeaders) => {
+    const attemptTimeout = remainingMs()
     const ctrl = new AbortController()
     let timedOut = false
-    const timer = setTimeout(() => { timedOut = true; ctrl.abort() }, timeoutMs)
+    let externallyAborted = false
+    const onAbort = () => { externallyAborted = true; ctrl.abort() }
+    if (signal?.aborted) onAbort()
+    else signal?.addEventListener('abort', onAbort, { once: true })
+    const timer = setTimeout(() => { timedOut = true; ctrl.abort() }, attemptTimeout)
     try {
       const init = { method, headers: requestHeaders, signal: ctrl.signal }
       if (body !== undefined) init.body = JSON.stringify(body)
@@ -210,25 +229,30 @@ async function requestJson(url, { method = 'GET', headers, body, timeoutMs = 150
       }
       return payload.data
     } catch (e) {
+      if (externallyAborted || signal?.aborted) throw new Error(`HAIER aborted ${method} ${path}`)
       if (timedOut) throw new Error(`HAIER timeout ${method} ${path}`)
       throw e
     } finally {
       clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
     }
   }
 
   for (let attempt = 0; attempt <= retries; attempt++) {
+    if (signal?.aborted) throw new Error(`HAIER aborted ${method} ${path}`)
     attempts = attempt + 1
     if (attempt > 0) {
       // 指数退避 + 抖动，避免多组并发在同一时刻一起重试
-      await sleep(300 * 2 ** (attempt - 1) + Math.floor(Math.random() * 200))
+      const backoff = 300 * 2 ** (attempt - 1) + Math.floor(Math.random() * 200)
+      if (deadline && Date.now() + backoff >= deadline) break
+      await sleep(backoff, signal)
     }
     try {
       try {
         return await send(order[usedIdx])
       } catch (e) {
         // 最终错误必须来自第二条通道，才能正确重试/冷却 429、503 等响应。
-        if (/^HAIER HTTP (401|403)\b/.test(String(e?.message)) && usedIdx === 0 && order.length > 1) {
+        if (!signal?.aborted && /^HAIER HTTP (401|403)\b/.test(String(e?.message)) && usedIdx === 0 && order.length > 1) {
           usedIdx = 1
           return await send(order[usedIdx])
         }
@@ -236,7 +260,7 @@ async function requestJson(url, { method = 'GET', headers, body, timeoutMs = 150
       }
     } catch (e) {
       lastErr = e
-      if (!isRetryable(e) || attempt === retries) break
+      if (signal?.aborted || !isRetryable(e) || attempt === retries || (deadline && Date.now() >= deadline)) break
     }
   }
   // 重试过就把尝试次数带出来，排查时能区分「一次就挂」和「重试都挂」
@@ -565,7 +589,7 @@ export function parseTokenLines(text, { limit = 20 } = {}) {
   return out
 }
 
-export function createHaierClient(env = {}, { fetch: fetchImpl = globalThis.fetch } = {}) {
+export function createHaierClient(env = {}, { fetch: fetchImpl = globalThis.fetch, signal: clientSignal = null } = {}) {
   const mode = env.HAIER_MODE || 'mock'
 
   if (mode === 'real') {
@@ -582,9 +606,11 @@ export function createHaierClient(env = {}, { fetch: fetchImpl = globalThis.fetc
       const base = String(env.HAIER_URL || '').replace(/\/+$/, '')
       if (!base) throw new Error('HAIER_URL is required in real mode')
 
-      const fetchStatus = async () => {
+      const fetchStatus = async ({ signal = clientSignal } = {}) => {
         const pid = /^\d+$/.test(String(positionId)) ? Number(positionId) : String(positionId)
         const timeoutMs = Number(env.HAIER_TIMEOUT_MS) > 0 ? Number(env.HAIER_TIMEOUT_MS) : 8000
+        const totalTimeoutMs = Number(env.HAIER_TOTAL_TIMEOUT_MS) > 0 ? Number(env.HAIER_TOTAL_TIMEOUT_MS) : Math.max(timeoutMs * 3, 25000)
+        const deadline = Date.now() + totalTimeoutMs
         // 默认匿名优先（读接口公开）；HAIER_AUTH_MODE=token 时改成先带 token
         const authFirst = String(env.HAIER_AUTH_MODE || '').toLowerCase() === 'token'
 
@@ -593,14 +619,18 @@ export function createHaierClient(env = {}, { fetch: fetchImpl = globalThis.fetc
           requestJson(`${base}/position/floorCodeList?positionId=${encodeURIComponent(pid)}`, {
             headers,
             timeoutMs,
+            deadline,
             authFirst,
             fetchImpl,
+            signal,
           }),
           requestJson(`${base}/position/positionDevice?id=${encodeURIComponent(pid)}`, {
             headers,
             timeoutMs,
+            deadline,
             authFirst,
             fetchImpl,
+            signal,
           }),
         ])
 
@@ -620,8 +650,10 @@ export function createHaierClient(env = {}, { fetch: fetchImpl = globalThis.fetc
               headers,
               body: { positionId: pid, floorCode, categoryCode, page, pageSize },
               timeoutMs,
+              deadline,
               authFirst,
               fetchImpl,
+              signal,
             })
             if (!Array.isArray(data?.items)) throw new Error('HAIER invalid device page')
             const items = data.items
@@ -657,7 +689,7 @@ export function createHaierClient(env = {}, { fetch: fetchImpl = globalThis.fetc
         let cursor = 0
         let failure = null
         await Promise.all(Array.from({ length: Math.min(4, combos.length) }, async () => {
-          while (cursor < combos.length && !failure) {
+          while (cursor < combos.length && !failure && !signal?.aborted) {
             const index = cursor++
             try {
               groups[index] = await pullCombo(...combos[index])
@@ -666,6 +698,7 @@ export function createHaierClient(env = {}, { fetch: fetchImpl = globalThis.fetc
             }
           }
         }))
+        if (signal?.aborted) throw new Error('HAIER aborted')
         if (failure) throw failure
         const raws = groups.flat()
 
@@ -686,9 +719,12 @@ export function createHaierClient(env = {}, { fetch: fetchImpl = globalThis.fetc
     }
 
     // B. 旧版单接口：整段 POST 后按 page/pageSize 翻页
-    const fetchStatus = async () => {
+    const fetchStatus = async ({ signal = clientSignal } = {}) => {
       const url = env.HAIER_URL
       if (!url) throw new Error('HAIER_URL is required in real mode')
+      const timeoutMs = Number(env.HAIER_TIMEOUT_MS) > 0 ? Number(env.HAIER_TIMEOUT_MS) : 8000
+      const totalTimeoutMs = Number(env.HAIER_TOTAL_TIMEOUT_MS) > 0 ? Number(env.HAIER_TOTAL_TIMEOUT_MS) : Math.max(timeoutMs * 3, 25000)
+      const deadline = Date.now() + totalTimeoutMs
       const basePayload = JSON.parse(env.HAIER_PAYLOAD || '{}')
       const items = []
       for (let page = 1; page <= 10; page++) {
@@ -696,9 +732,11 @@ export function createHaierClient(env = {}, { fetch: fetchImpl = globalThis.fetc
           method: 'POST',
           headers,
           body: { ...basePayload, page, pageSize },
-          timeoutMs: Number(env.HAIER_TIMEOUT_MS) > 0 ? Number(env.HAIER_TIMEOUT_MS) : 8000,
+          timeoutMs,
+          deadline,
           authFirst: String(env.HAIER_AUTH_MODE || '').toLowerCase() === 'token',
           fetchImpl,
+          signal,
         })
         if (!Array.isArray(data?.items)) throw new Error('HAIER invalid device page')
         const arr = data.items

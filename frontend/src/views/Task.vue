@@ -303,18 +303,20 @@ async function submit() {
     const session = taskSessionKey(userStore)
     const result = await confirmAction({
       read: () => ({ ...registrationSnapshot(selectedMachine.value, { mode: mode.value, minutes: minutes.value, program: program.value, programLabel: programLabel.value, note: note.value, useDisinfectant: useDisinfectant.value, selfCleaned: selfCleaned.value }), userId: userStore.user?.id || '', dorm: dorm.code, disposed }),
-      describe: registrationDescription,
-      execute: (snapshot) => api('/api/tasks', { method: 'POST', body: registrationBody(snapshot) }),
+      describe: (snapshot) => registrationDescription(snapshot, now.value),
+      execute: (snapshot) => api('/api/tasks', { method: 'POST', body: registrationBody(snapshot, now.value) }),
       onChanged: () => showToast('机器或填写内容已变化，请检查后重新确认'),
     })
     if (result.status !== 'submitted') return
     taskQuery.invalidate(session)
+    loadBoard.invalidate?.()
     if (disposed || session !== taskSessionKey(userStore)) return
     showToast({ message: '已登记，提醒计时已保存', className: 'user-action-feedback' })
     note.value = ''
     useDisinfectant.value = false
     selfCleaned.value = false
     void loadTasks({ quiet: true })
+    void loadMachines(true)
   } catch (e) {
     if (e?.message === NEED_LOGIN) router.push({ path: '/login', query: { to: '/task' } })
     else showToast(e?.message || '登记失败')
@@ -345,7 +347,7 @@ async function take(t) {
     const receipt = result.value?.task
     if (receipt?.id !== t.id || receipt.done !== true) throw new Error('取衣结果待核对，正在刷新记录')
     taskQuery.markTaken(session, receipt)
-    loadBoard.invalidate()
+    loadBoard.invalidate?.()
     if (disposed || session !== taskSessionKey(userStore)) return
     const takenAt = receipt.takenAt || new Date().toISOString()
     const source = tasks.value.find(item => item.id === t.id)
@@ -377,10 +379,12 @@ async function remove(t) {
     if (result.status !== 'submitted') return
     rememberRemovedTask(owner, t.id)
     taskQuery.invalidate(session)
+    loadBoard.invalidate?.()
     if (disposed || session !== taskSessionKey(userStore)) return
     tasks.value = tasks.value.filter((x) => x.id !== t.id)
     showToast('已删除')
     void loadTasks({ quiet: true })
+    void loadMachines(true)
   } catch (e) {
     showToast(e?.message || '删除失败')
   }
@@ -464,45 +468,55 @@ async function loadPickups() {
   try { return await pickupsPending } finally { pickupsPending = null }
 }
 function refresh(force = false) { return Promise.all([loadMachines(force), loadTasks({ quiet: !force }), loadPickups()]) }
+function startClock() { stopClock(); if (document.visibilityState === 'visible') clockTimer = setInterval(() => { now.value = Date.now() + clockOffset }, 1000) }
+function stopClock() { if (clockTimer) clearInterval(clockTimer); clockTimer = null }
 function startPoll() { stopPoll(); if (document.visibilityState === 'visible') timer = setInterval(() => refresh(), 30000) }
 function stopPoll() { if (timer) clearInterval(timer); timer = null }
-function onVis() { if (document.visibilityState === 'visible') { now.value = Date.now() + clockOffset; refresh(true); startPoll() } else stopPoll() }
+function onVis() {
+  if (document.visibilityState === 'visible') {
+    now.value = Date.now() + clockOffset
+    refresh(true)
+    startPoll()
+    startClock()
+  } else {
+    stopPoll()
+    stopClock()
+  }
+}
 
 onMounted(async () => {
   startPoll()
+  startClock()
   document.addEventListener('visibilitychange', onVis)
   window.addEventListener('online', onVis)
   window.addEventListener('pageshow', onVis)
-  clockTimer = setInterval(() => { now.value = Date.now() + clockOffset }, 1000)
   const initialMachines = loadMachines()
   void loadTasks()
   void loadPickups()
   await initialMachines
   if (disposed) return
-  if (route.query.machine && machines.value.some((m) => String(m.id) === String(route.query.machine))) {
-    selected.value = String(route.query.machine)
+  const requestedMachine = route.query.machine || route.query.machineId
+  if (requestedMachine && machines.value.some((m) => String(m.id) === String(requestedMachine))) {
+    selected.value = String(requestedMachine)
     syncMode()
   }
 })
 onUnmounted(() => {
   disposed = true
   stopPoll()
+  stopClock()
   document.removeEventListener('visibilitychange', onVis)
   window.removeEventListener('online', onVis)
   window.removeEventListener('pageshow', onVis)
-  if (clockTimer) clearInterval(clockTimer)
 })
 </script>
 <style scoped>
 .laundry-intro{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:22px 16px 8px}.laundry-intro h1{margin:0 0 6px;font-size:23px;letter-spacing:.02em}.laundry-intro p{margin:0;font-size:12px;color:var(--text-dim)}.laundry-intro>.van-button{flex:none;min-height:42px;border-radius:13px;color:var(--text);background:var(--bg-card);border-color:var(--border)}.task .quick .van-button{border-radius:11px}.task .quick .van-button--default{background:var(--bg);border-color:var(--border);color:var(--text)}
-.form-heading,.section-heading{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:7px}.form-heading{padding:2px 2px 16px;border-bottom:1px solid var(--border);margin-bottom:16px}.form-heading h2,.section-heading h2{font-size:16px;margin:0}.form-heading span,.section-heading span{font-size:11px;color:var(--text-dim)}.task .form{padding:18px 16px;border-radius:20px}.task .tasks{margin-top:20px;gap:12px}.task .task-item{border-radius:18px;padding:16px}.task .ti-name{font-size:16px;line-height:1.5;overflow-wrap:anywhere}.task .task-details{line-height:1.7}.task .ti-time{font-size:15px;font-weight:600;line-height:1.6;margin:8px 0}.task .ti-ops{padding-top:10px;border-top:1px solid var(--border)}.task .ti-ops>.van-button{border-radius:10px;min-height:40px}.task .form>.van-button{border-radius:13px;min-height:46px;margin-top:14px}.task .mode-row{flex-wrap:wrap}.task .mode{line-height:1.6}.task .history-tasks{padding:20px 16px 30px;border-top:1px solid var(--border)}@media(min-width:700px){.task .form,.task .tasks,.laundry-intro{max-width:760px;margin-left:auto;margin-right:auto}.task .form{margin-top:16px}.task .ti-ops{border-top:0;border-left:1px solid var(--border);padding:0 0 0 14px}.task .tasks{padding-inline:12px}}@media(max-width:350px){.laundry-intro{padding-inline:12px;gap:8px}.laundry-intro h1{font-size:21px}.laundry-intro>.van-button{font-size:11px;padding-inline:8px}}
-</style>
-
-<style scoped>
+.form-heading,.section-heading{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:7px}.form-heading{padding:2px 2px 16px;border-bottom:1px solid var(--border);margin-bottom:16px}.form-heading h2,.section-heading h2{font-size:16px;margin:0}.form-heading span,.section-heading span{font-size:11px;color:var(--text-dim)}.task .form{padding:18px 16px;border-radius:20px}.task .tasks{margin-top:20px;gap:12px}.task .task-item{border-radius:18px;padding:16px}.task .ti-name{font-size:16px;line-height:1.5;overflow-wrap:anywhere}.task .task-details{line-height:1.7}.task .ti-time{font-size:15px;font-weight:600;line-height:1.6;margin:8px 0}.task .ti-ops{padding-top:10px;border-top:1px solid var(--border)}.task .ti-ops>.van-button{border-radius:10px;min-height:40px}.task .form>.van-button{border-radius:13px;min-height:46px;margin-top:14px}.task .mode-row{flex-wrap:wrap}.task .mode{line-height:1.6}.task .history-tasks{padding:20px 16px 30px;border-top:1px solid var(--border)}
 .task-note{font-size:12px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0;color:var(--text)}.task-details{font-size:11px;color:var(--text-dim);margin-top:5px}
-.task-links{display:flex;gap:10px;padding:12px 12px 0}.ti-ops{flex-wrap:wrap;max-width:185px}.tasks h2{font-size:18px}.history-tasks{margin-top:28px;padding-bottom:28px}.history-tasks h2,.history-tasks p{margin:0}.history-item{align-items:flex-start}
-.task-links .friend-link,.ti-ops .pickup-button{color:#bbf7d0;background:#17352c;border-color:#3f7657}.task-links .assistant-link{color:#bae6fd;background:#123348;border-color:#3c718d}
-.task-links{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.task-links>.van-button{width:100%;height:auto;min-height:44px;padding:10px 8px;white-space:normal;border-radius:12px}.quick{display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.quick .van-button{height:auto;min-height:44px;padding:9px 6px;line-height:1.5;white-space:normal;min-width:0}.ti-ops>.van-button{min-height:38px}
+.ti-ops{flex-wrap:wrap;max-width:185px}.tasks h2{font-size:18px}.history-tasks{margin-top:28px;padding-bottom:28px}.history-tasks h2,.history-tasks p{margin:0}.history-item{align-items:flex-start}
+.ti-ops .pickup-button{color:#bbf7d0;background:#17352c;border-color:#3f7657}
+.quick{display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:10px 0}.quick .van-button{height:auto;min-height:44px;padding:9px 6px;line-height:1.5;white-space:normal;min-width:0}.ti-ops>.van-button{min-height:38px}
 .dorm-switch { border: 0; background: transparent; color: var(--primary); cursor: pointer; }
 .form-tip { font-size: 12px; color: var(--text-dim); }
 .form-tip button { border: 0; background: transparent; color: var(--primary); cursor: pointer; }
@@ -512,8 +526,6 @@ onUnmounted(() => {
 .form { margin: 12px; padding: 12px; }
 .field-label { font-size: 13px; color: var(--text-dim); margin: 12px 0 6px; }
 .field-label:first-child { margin-top: 0; }
-.quick { display: flex; gap: 8px; margin: 10px 0; }
-.quick .van-button { flex: 1; }
 .mode-row { display: flex; gap: 8px; margin: 10px 0; }
 .mode {
   font-size: 12px;
@@ -535,5 +547,7 @@ onUnmounted(() => {
 .state-idle { color: #22c55e; }
 .state-faulty { color: #ef4444; }
 .ti-ops { display: flex; flex: none; gap: 6px; }
-@media(max-width:480px){.task-item{align-items:stretch;flex-direction:column}.ti-ops{max-width:none;justify-content:flex-end}.history-item>.van-button{align-self:flex-end}.quick{flex-wrap:wrap}.quick .van-button{flex:1 0 40%;min-height:44px}}
+@media(min-width:700px){.task .form,.task .tasks,.laundry-intro{max-width:760px;margin-left:auto;margin-right:auto}.task .form{margin-top:16px}.task .ti-ops{border-top:0;border-left:1px solid var(--border);padding:0 0 0 14px}.task .tasks{padding-inline:12px}}
+@media(max-width:480px){.task-item{align-items:stretch;flex-direction:column}.ti-ops{max-width:none;justify-content:flex-end}.history-item>.van-button{align-self:flex-end}}
+@media(max-width:350px){.laundry-intro{padding-inline:12px;gap:8px}.laundry-intro h1{font-size:21px}.laundry-intro>.van-button{font-size:11px;padding-inline:8px}}
 </style>
