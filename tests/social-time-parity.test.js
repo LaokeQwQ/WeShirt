@@ -34,7 +34,9 @@ test('pickup duration tasks share calibrated platform time with owner tasks and 
   assert.equal(friend.timingSource,'upstream');assert.equal(friend.timeOffsetMinutes,2);assert.equal(friend.completionConfirmed,false)
   assert.equal(JSON.stringify(friend).includes('private-'),false);assert.equal(friend.disinfectant,undefined);assert.equal(friend.userId,undefined)
  }
- assert.deepEqual(await get('/api/social/pickups','outsider'),{received:[],sent:[]})
+ const outsiderPickups = await get('/api/social/pickups','outsider')
+ assert.deepEqual({ received: outsiderPickups.received, sent: outsiderPickups.sent }, { received: [], sent: [] })
+ assert.equal(outsiderPickups.serverNow, iso(T))
 })
 
 test('a pickup for an older registration cannot inherit the same owners next machine cycle or its completion',async t=>{

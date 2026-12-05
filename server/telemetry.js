@@ -1,5 +1,6 @@
 import { apiErr, json } from '../packages/core/util.js'
 import { normalizeDormBuilding } from '../packages/core/buildings.js'
+import { getSiteConfig } from './site.js'
 import { readStreamBytes } from '../packages/core/stream-bytes.js'
 import { normalizeTelemetryEvent, telemetryDay, emptyTelemetryBucket, addTelemetry, summarizeTelemetry, RETENTION_DAYS } from '../packages/core/telemetry.js'
 
@@ -66,7 +67,8 @@ export function registerTelemetryRoutes(app, { store, checkAdmin }) {
     const rawDays = c.req.query('days') || '7'
     const days = Number(rawDays)
     const dorm = c.req.query('dorm') || ''
-    if (!Number.isInteger(days) || days < 1 || days > RETENTION_DAYS || (dorm && !normalizeDormBuilding(dorm))) return apiErr('bad_param', '遥测筛选无效')
+    const buildings = dorm ? (await getSiteConfig(store)).buildings : undefined
+    if (!Number.isInteger(days) || days < 1 || days > RETENTION_DAYS || (dorm && !normalizeDormBuilding(dorm, buildings))) return apiErr('bad_param', '遥测筛选无效')
     const records = await Promise.all(Array.from({ length: days }, (_, i) => store.get(`telemetryday:${telemetryDay(Date.now() - i * DAY_MS)}`, null)))
     return json(summarizeTelemetry(records.map((record) => record?.scopes?.[dorm || 'all']), days), 200, { 'Cache-Control': 'no-store' })
   })

@@ -29,10 +29,14 @@ function writeCached(u) {
   }
 }
 
+function readToken() {
+  try { return localStorage.getItem('ws_token') || '' } catch { return '' }
+}
+
 export const useUserStore = defineStore('user', {
   state: () => ({
     user: readCached(),
-    token: localStorage.getItem('ws_token') || '',
+    token: readToken(),
     // 是否已确认登录态（bootstrap 完成后为 true），路由守卫用它避免误跳
     ready: false,
     profileRevision: 0

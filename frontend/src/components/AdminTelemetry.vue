@@ -34,8 +34,10 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { api } from '../api'
+import { useDormStore } from '../stores/dorm'
 import { DORM_BUILDINGS, dormBuildingName } from '../../../packages/core/buildings.js'
-const buildings = DORM_BUILDINGS
+const dormStore = useDormStore()
+const buildings = computed(() => dormStore.buildings?.length ? dormStore.buildings : DORM_BUILDINGS)
 const days = ref(7)
 const dorm = ref('')
 const loading = ref(false)
@@ -45,8 +47,8 @@ let generation = 0
 const qualityEntries = computed(() => Object.entries(data.value?.room?.quality || {}))
 function number(value, digits = 1) { return value != null && Number.isFinite(Number(value)) ? Number(value).toLocaleString('zh-CN', { maximumFractionDigits: digits }) : '—' }
 function ms(value) { return value == null ? '—' : number(value, 0) + ' ms' }
-function buildingName(code) { return dormBuildingName(code) || '未选择' }
-function qualityName(key) { return ({ low: '流畅', mid: '均衡', high: '精细' })[key] || key }
+function buildingName(code) { return dormBuildingName(code, buildings.value) || '未选择' }
+function qualityName(key) { return ({ low: '省电', mid: '均衡', high: '清晰' })[key] || key }
 function time(value) { return value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—' }
 async function load() {
   const request = ++generation

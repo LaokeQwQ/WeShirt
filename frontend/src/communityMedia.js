@@ -1,4 +1,4 @@
-import { getToken, apiError } from './api'
+import { getToken, setToken, restoreDeviceSession, apiError, NEED_LOGIN } from './api'
 const BASE = import.meta.env.VITE_API_BASE ?? (import.meta.env.DEV ? 'http://localhost:8787' : '')
 const MAX_VIDEO = 4 * 1024 * 1024
 const mediaPath = /^\/api\/messages\/media\/media_[a-f0-9-]{36}$/
@@ -37,18 +37,36 @@ export async function prepareCommunityFile(file, avatar = false) {
     return file
   } finally { video.removeAttribute('src'); video.load(); URL.revokeObjectURL(url) }
 }
+async function authorizedMediaRequest(url, options) {
+  let sentToken = getToken()
+  if (!sentToken) return null
+  const run = (tok) => mediaRequest(url, { ...options, headers: { ...(options.headers || {}), Authorization: 'Bearer ' + tok } })
+  let response = await run(sentToken)
+  if (response.status === 401) {
+    if (response.body && !response.bodyUsed) void response.body.cancel().catch(() => {})
+    if (getToken() === sentToken) {
+      try { await restoreDeviceSession({ silent: false }) }
+      catch (err) {
+        if (getToken() === sentToken && (err?.status === 401 || err?.message === NEED_LOGIN)) setToken('')
+        throw err
+      }
+    }
+    const nextToken = getToken()
+    if (!nextToken) return response
+    response = await run(nextToken)
+  }
+  return response
+}
 export async function uploadCommunityMedia(file, channel, avatar = false) {
-  const token = getToken()
-  if (!token) throw new Error('请先登录再发送附件')
+  if (!getToken()) throw new Error('请先登录再发送附件')
   const path = avatar ? '/api/messages/channels/' + encodeURIComponent(channel) + '/avatar' : '/api/messages/media'
-  const response = await checked(await mediaRequest(BASE + path + '?channel=' + encodeURIComponent(channel), { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': file.type }, body: file, signal: AbortSignal.timeout(30000), cache: 'no-store' }))
+  const response = await checked(await authorizedMediaRequest(BASE + path + '?channel=' + encodeURIComponent(channel), { method: 'POST', headers: { 'Content-Type': file.type }, body: file, signal: AbortSignal.timeout(30000), cache: 'no-store' }))
   return response.json()
 }
 export async function fetchCommunityMedia(media) {
   if (!mediaPath.test(media?.url || '')) throw new Error('附件地址无效')
-  const token = getToken()
-  if (!token) throw new Error('登录后可查看图片和视频')
-  const response = await checked(await mediaRequest(BASE + media.url, { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store', signal: AbortSignal.timeout(30000) }))
+  if (!getToken()) throw new Error('登录后可查看图片和视频')
+  const response = await checked(await authorizedMediaRequest(BASE + media.url, { cache: 'no-store', signal: AbortSignal.timeout(30000) }))
   const mime = (response.headers.get('content-type') || '').split(';')[0]
   if (!/^(?:image\/(?:png|jpeg|gif|webp)|video\/mp4)$/.test(mime) || Number(response.headers.get('content-length')) > MAX_VIDEO) throw new Error('附件内容无效')
   const reader = response.body.getReader(), parts = []; let size = 0

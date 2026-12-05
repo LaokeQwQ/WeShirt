@@ -166,7 +166,9 @@ test('代取双方获取最新机器状态与剩余时间，第三人看不到�
   assert.equal(received.task.machineName, '桂园1号烘干机')
   assert.equal(received.task.endAt, finishAt)
   assert.equal(received.task.leftMin, 5)
-  assert.deepEqual(await service.pickups('c'), { received: [], sent: [] })
+  const outsiderPickups = await service.pickups('c')
+  assert.deepEqual({ received: outsiderPickups.received, sent: outsiderPickups.sent }, { received: [], sent: [] })
+  assert.ok(Number.isFinite(Date.parse(outsiderPickups.serverNow)))
   await service.respondPickup('b', request.request.id, 'accept')
   await service.respondPickup('b', request.request.id, 'complete')
   const task = (await store.get('tasks:a'))[0]

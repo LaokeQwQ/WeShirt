@@ -182,6 +182,8 @@ let readRepairScope = ''
 let channelsPending = null
 let messagesPending = null
 let directoryVerified = false
+let scrolledMessageId = ''
+let scrollFrame = 0
 const reader = createChannelReadTracker({
   context:()=>({key:scope.value,owner:user.isLoggedIn?ownerKey.value:'',channel:channelCode.value,machineId:machineId.value}),
   visible:()=>document.visibilityState==='visible' && (!document.hasFocus || document.hasFocus()) && !showMute.value && !showReport.value && !showMentions.value && !showAdd.value && !showMessageActions.value && !mediaPreviews.value.size && !draftVideoFullscreen.value && !document.fullscreenElement && !document.webkitFullscreenElement,
@@ -346,7 +348,16 @@ async function performLoadMessages(append) {
     page.value = targetPage
     hasMore.value = Boolean(data.pagination?.hasMore)
     mute.value = data.mute || data.moderation || null
-    if (route.query.message) nextTick(() => document.getElementById('message-' + route.query.message)?.scrollIntoView({ block: 'center', behavior: 'smooth' }))
+    if (route.query.message && scrolledMessageId !== String(route.query.message)) {
+      const targetId = String(route.query.message)
+      nextTick(() => {
+        const el = document.getElementById('message-' + targetId)
+        if (el) {
+          scrolledMessageId = targetId
+          el.scrollIntoView({ block: 'center', behavior: 'smooth' })
+        }
+      })
+    }
     nextTick(() => reader.schedule())
   } catch (e) {
     if (!disposed && request === generation && requestScope === scope.value) {
@@ -458,7 +469,19 @@ async function confirmMute(action) {
   finally { if (!disposed) moderatingId.value = '' }
 }
 
-watch(ownerKey, (owner) => {
+watch(ownerKey, (owner, previous) => {
+  if (previous !== undefined && owner !== previous) {
+    const previews = new Set([attachment.value?.preview, ...[...drafts.values()].map((draft) => draft.attachment?.preview)])
+    for (const url of previews) if (url) URL.revokeObjectURL(url)
+    drafts.clear()
+    attachment.value = null
+    text.value = ''
+    reply.value = null
+    selectedMentions.value = []
+    mentionAll.value = false
+    announcement.value = false
+    activeScope = ''
+  }
   communityViewCache.setSession(owner)
   channelGeneration++
   directoryVerified = false
@@ -468,9 +491,12 @@ watch(ownerKey, (owner) => {
   if (cached) applyDirectory(cached)
 }, { immediate: true, flush: 'sync' })
 
+watch(() => route.query.message, () => { scrolledMessageId = '' })
+
 watch(scope, (next) => {
   if (activeScope) drafts.set(activeScope, { text: text.value, reply: reply.value, attachment: attachment.value, mentions: selectedMentions.value, mentionAll: mentionAll.value, announcement: announcement.value })
   activeScope = next
+  scrolledMessageId = ''
   const draft = drafts.get(next)
   text.value = draft?.text || ''
   reply.value = draft?.reply || null
@@ -492,7 +518,18 @@ watch(() => [channelCode.value, machineId.value, ownerKey.value, Boolean(current
 watch(text, (value, old) => { if (value.endsWith('@') && value.length > old.length) openMentions() })
 watch(()=>[showMute.value,showReport.value,showMentions.value,showAdd.value,showMessageActions.value,mediaPreviews.value.size>0,draftVideoFullscreen.value],values=>{if(values.some(Boolean))reader.pause();else nextTick(()=>reader.schedule())},{flush:'sync'})
 function onVisible() { cancelHold(); reader.reset(); clock.value = Date.now(); transport.visibilityChanged(); if (document.visibilityState === 'visible') { if(!channelCode.value)refresh();else reader.schedule() } }
-function onScroll() { cancelHold(); reader.schedule() }
+function onScroll(event) {
+  cancelHold()
+  if (event?.type === 'scroll' && messageList.value) {
+    const target = event.target
+    if (target && target !== document && target !== window && target !== document.documentElement && target !== document.body && !target.contains(messageList.value) && !messageList.value.contains(target)) return
+  }
+  if (scrollFrame) return
+  scrollFrame = requestAnimationFrame(() => {
+    scrollFrame = 0
+    if (!disposed) reader.schedule()
+  })
+}
 onMounted(() => {
   ticker = setInterval(() => { if (document.visibilityState === 'visible') clock.value = Date.now() }, 30000)
   document.addEventListener('visibilitychange', onVisible)
@@ -503,7 +540,7 @@ onMounted(() => {
   window.addEventListener('focus', onScroll)
   window.addEventListener('resize', onScroll)
 })
-onUnmounted(() => { disposed = true; reader.dispose(); generation++; machineGeneration++; channelGeneration++; transport.stop(); cancelHold(); clearInterval(ticker); const previews = new Set([attachment.value?.preview, ...[...drafts.values()].map((draft) => draft.attachment?.preview)]); for (const url of previews) if (url) URL.revokeObjectURL(url); drafts.clear(); document.removeEventListener('visibilitychange', onVisible); document.removeEventListener('fullscreenchange', onFullscreenChange); document.removeEventListener('webkitfullscreenchange', onFullscreenChange); document.removeEventListener('scroll', onScroll, true); window.removeEventListener('blur', cancelHold);window.removeEventListener('focus',onScroll);window.removeEventListener('resize',onScroll) })
+onUnmounted(() => { disposed = true; cancelAnimationFrame(scrollFrame); scrollFrame = 0; reader.dispose(); generation++; machineGeneration++; channelGeneration++; transport.stop(); cancelHold(); clearInterval(ticker); const previews = new Set([attachment.value?.preview, ...[...drafts.values()].map((draft) => draft.attachment?.preview)]); for (const url of previews) if (url) URL.revokeObjectURL(url); drafts.clear(); document.removeEventListener('visibilitychange', onVisible); document.removeEventListener('fullscreenchange', onFullscreenChange); document.removeEventListener('webkitfullscreenchange', onFullscreenChange); document.removeEventListener('scroll', onScroll, true); window.removeEventListener('blur', cancelHold);window.removeEventListener('focus',onScroll);window.removeEventListener('resize',onScroll) })
 </script>
 <style scoped>.composer-tools{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;padding:16px 4px 4px}.composer-tools button{display:flex;flex-direction:column;align-items:center;gap:8px;min-height:74px;padding:12px 4px;border:1px solid var(--border);border-radius:16px;background:var(--bg);color:var(--text);font-size:12px;cursor:pointer}.composer-tools .van-icon{font-size:25px;color:var(--primary)}.composer-tools p{grid-column:1/-1;margin:0;color:var(--text-dim);text-align:center;font-size:11px}</style>
 

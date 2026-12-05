@@ -63,20 +63,25 @@ test('网站目录延迟加载后恢复自定义楼筛选，旧用户列表不�
   assert.equal(panel.users.value[0].id, 'current')
 })
 
-test('账号管理员仅有Bearer也能导出日志，会话和Bearer均存在时保留两种认证', async () => {
+test('账号管理员仅有Bearer也能导出日志，会话和Bearer均存在时保留两种认证，且延迟回收Blob避免移动端下载中止', async () => {
   for (const session of [null, { session: 'local-admin-session' }]) {
-    const fetches = [], downloads = [], revoked = []
+    const fetches = [], downloads = [], revoked = [], timers = []
     const panel = evaluate({
       getToken: () => 'local-user-token', getAdminSession: () => session,
       fetch: async (path, options) => { fetches.push({ path, options }); return { ok: true, blob: async () => new Blob(['test']) } },
       document: { createElement: () => ({ click() { downloads.push(true) } }) },
       URL: { createObjectURL: () => 'blob:local-test', revokeObjectURL: (url) => revoked.push(url) },
+      setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length },
     })
     await panel.exportLogs()
     assert.equal(fetches.length, 1)
     assert.equal(fetches[0].options.headers.Authorization, 'Bearer local-user-token')
     assert.equal(fetches[0].options.headers['x-admin-token'], session?.session)
     assert.equal(downloads.length, 1)
+    assert.deepEqual(revoked, [], 'blob URL must not be revoked synchronously before download starts')
+    assert.equal(timers.length, 1)
+    assert.ok(timers[0].ms >= 1000)
+    timers[0].fn()
     assert.deepEqual(revoked, ['blob:local-test'])
   }
 })
@@ -134,12 +139,13 @@ test('机器登记人导航携带账号筛选，用户CSV保留筛选且兼容�
   await machinePanel.openOccupant({ userId: 'occupier_123' })
   assert.equal(router.currentRoute.value.path, '/admin/users')
   assert.equal(router.currentRoute.value.query.q, 'occupier_123')
-  const fetches = [], downloads = []
+    const fetches = [], downloads = [], revoked = [], timers = []
   const panel = evaluate({
     useRoute: () => router.currentRoute.value, getToken: () => 'fixture-user-token', getAdminSession: () => ({ session: 'fixture-admin-session' }),
     fetch: async (path, options) => { fetches.push({ path, options }); return { ok: true, blob: async () => new Blob(['masked,csv']) } },
     document: { createElement: () => ({ click() { downloads.push(true) } }) },
-    URL: { createObjectURL: () => 'blob:csv', revokeObjectURL() {} },
+    URL: { createObjectURL: () => 'blob:csv', revokeObjectURL: (url) => revoked.push(url) },
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length },
   }, '({ exportUsers, userQ })')
   assert.equal(panel.userQ.value, 'occupier_123')
   await panel.exportUsers()
@@ -147,4 +153,24 @@ test('机器登记人导航携带账号筛选，用户CSV保留筛选且兼容�
   assert.equal(fetches[0].options.headers.Authorization, 'Bearer fixture-user-token')
   assert.equal(fetches[0].options.headers['x-admin-token'], 'fixture-admin-session')
   assert.equal(downloads.length, 1)
+  assert.deepEqual(revoked, [])
+  timers[0].fn()
+  assert.deepEqual(revoked, ['blob:csv'])
+})
+
+test('操作日志筛选快速变化时不丢弃新请求，且旧响应不能覆盖新筛选结果', async () => {
+  const requests = []
+  const panel = evaluate({
+    defineProps: () => reactive({ tab: 'logs' }),
+    api: (path) => { const task = deferred(); requests.push({ ...task, path }); return task.promise },
+  }, '({ logLevel, loadLogs, logs })')
+  panel.logLevel.value = 'warn'
+  const second = panel.loadLogs()
+  assert.equal(requests.length, 2)
+  assert.match(requests[1].path, /level=warn/)
+  requests[1].resolve({ events: [{ id: 'warn-1' }], total: 1 })
+  await second
+  requests[0].resolve({ events: [{ id: 'stale-all' }], total: 1 })
+  await Promise.resolve(); await Promise.resolve()
+  assert.deepEqual(panel.logs.value.map((row) => row.id), ['warn-1'])
 })

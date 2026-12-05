@@ -18,6 +18,11 @@
       <div class="stat fal"><div class="stat-num">{{ liveBoard?.faulty ?? '-' }}</div><div class="stat-label">故障</div></div>
     </div>
 
+    <div v-if="error && board" class="board-tip" role="status"><span>刷新失败，显示上次数据：{{ error }}</span><button type="button" @click="load(true)">重新检查</button></div>
+    <div v-else-if="sourceBoard?.freshness?.layoutOnly" class="board-tip" role="status"><span>暂时无法确认机器状态，当前仅显示机位</span><button type="button" @click="load(true)">重新检查</button></div>
+    <div v-else-if="sourceBoard?.freshness?.syncFailed" class="board-tip" role="status"><span>最近一次同步未成功，显示上次有效数据</span><button type="button" @click="load(true)">重新检查</button></div>
+    <div v-else-if="staleMinutes >= 3" class="board-tip" role="status"><span>数据已 {{ formatStaleAge(staleMinutes) }}未更新，请以现场为准</span><button type="button" @click="load(true)">重新检查</button></div>
+
     <div class="board-heading"><h2>{{ dorm.name }}洗衣房</h2><span>{{ sourceBoard ? `更新于 ${new Date(sourceBoard.updatedAt).toLocaleTimeString('zh-CN', {hour:'2-digit',minute:'2-digit'})}` : '正在读取…' }}</span></div>
     <div class="kind-filter"><button v-for="k in kinds" :key="k.value" :class="{on:kind===k.value}" @click="kind=k.value">{{ k.text }}</button></div>
     <div class="sort-note"><span>最快可用优先</span><button type="button" :class="{on:onlyFavorites}" :aria-pressed="onlyFavorites" @click="onlyFavorites=!onlyFavorites"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9Z"/></svg>{{onlyFavorites?'查看全部机器':'常用机器'}}<span v-if="favorites.length && !onlyFavorites">{{favorites.length}}</span></button></div>
@@ -34,13 +39,9 @@
       <div v-else-if="refreshing && !sourceBoard" class="empty text-dim" role="status">正在读取本楼机器…</div>
       <div v-else-if="!currentMachines.length" class="empty text-dim">{{ onlyFavorites ? '当前楼栋或筛选下没有收藏机器，可切换“查看全部机器”。' : dorm.code ? '这栋楼暂无符合筛选的机器' : '先选择住宿楼' }}</div>
       <div v-else class="grid">
-        <MachineCard v-for="m in currentMachines" :key="m.id" :machine="m" :slot="machineSlot(sourceBoard?.slotMapping,m.id)" :favorite="favorites.includes(String(m.id))" @favorite="loadFavorites" />
+        <MachineCard v-for="m in currentMachines" :key="m.id" :machine="m" :slot="machineSlot(sourceBoard?.slotMapping,m.id)" :favorite="favorites.includes(String(m.id))" :now="effectiveNow" @favorite="loadFavorites" />
       </div>
     </van-pull-refresh>
-    <div v-if="error && board" class="board-tip">刷新失败，显示上次数据：{{ error }}</div>
-    <div v-else-if="sourceBoard?.freshness?.layoutOnly" class="board-tip">暂时无法确认机器状态，当前仅显示机位 <button @click="load(true)">重新检查</button></div>
-    <div v-else-if="sourceBoard?.freshness?.syncFailed" class="board-tip">最近一次同步未成功，显示上次有效数据 <button @click="load(true)">重新检查</button></div>
-    <div v-else-if="staleMinutes >= 3" class="board-tip">数据已 {{ staleMinutes }} 分钟未更新，请以现场为准</div>
     </div>
   </div>
 </template>
@@ -51,9 +52,8 @@ import { api } from '../api'
 import { sortByAvailability } from '../machineOrder'
 import { useUserStore } from '../stores/user'
 import { useRouter } from 'vue-router'
-import { showToast } from 'vant'
 import { useDormStore } from '../stores/dorm'
-import { filterDormFloors, boardAgeMinutes } from '../boardQuery'
+import { filterDormFloors, boardAgeMinutes, formatStaleAge } from '../boardQuery'
 import { useDormBoard } from '../useDormBoard'
 import { platformNow } from '../platformClock'
 import FloorTabs from '../components/FloorTabs.vue'
@@ -67,12 +67,14 @@ const user=useUserStore()
 const favorites=ref([]),onlyFavorites=ref(false)
 let favoritesGeneration=0
 async function loadFavorites(){const generation=++favoritesGeneration,owner=user.user?.id;favorites.value=[];if(!user.ready||!user.isLoggedIn)return;try{const d=await api('/api/user/laundry-preferences');if(generation===favoritesGeneration&&owner===user.user?.id)favorites.value=d.preferences?.favorites||d.favorites||[]}catch{}}
-watch(()=>`${user.ready}:${user.user?.id || ''}:${user.token || ''}`,loadFavorites,{immediate:true})
+watch(()=>`${user.ready}:${user.isLoggedIn}:${user.user?.id || ''}`,loadFavorites,{immediate:true})
 
 const { sourceBoard, now, error, refreshing, load } = useDormBoard(dorm)
+const effectiveNow = computed(() => platformNow(sourceBoard.value, now.value))
 const floors = computed(() => filterDormFloors(sourceBoard.value, dorm.code, dorm.buildings).map((f) => ({ ...f, machines: (f.machines || []).map((m) => {
+  if (!['occupied', 'abnormal'].includes(m.state)) return m
   const end = m.finishAt ? new Date(m.finishAt).getTime() : NaN
-  return Number.isFinite(end) ? { ...m, leftMin: Math.max(0, Math.ceil((end - platformNow(sourceBoard.value, now.value)) / 60000)) } : m
+  return Number.isFinite(end) ? { ...m, leftMin: Math.max(0, Math.ceil((end - effectiveNow.value) / 60000)) } : m
 }) })))
 const board = computed(() => {
   if (!sourceBoard.value) return null
@@ -89,7 +91,7 @@ watch(floors, (next) => { if (activeFloor.value !== 'all' && !next.some((f) => f
 // 当前楼层机器列表
 const currentMachines = computed(() => {
   const list=activeFloor.value==='all'?floors.value.flatMap(f=>f.machines||[]):floors.value.find(f=>f.code===activeFloor.value)?.machines||[]
-  return sortByAvailability(list.filter((m)=>(!kind.value||m.kind===kind.value)&&(!onlyFavorites.value||favorites.value.includes(String(m.id)))),now.value)
+  return sortByAvailability(list.filter((m)=>(!kind.value||m.kind===kind.value)&&(!onlyFavorites.value||favorites.value.includes(String(m.id)))),effectiveNow.value)
 })
 
 function goDisplay() { router.push('/display') }
@@ -142,7 +144,8 @@ function goRoom() { router.push('/') }
 .sort-note svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.6; }
 .sort-note .on svg { fill: currentColor; }
 .dorm-switch { border: 0; background: transparent; color: inherit; font-size: 16px; font-weight: 600; cursor: pointer; }
-.board-tip { padding: 12px; color: #fbbf24; font-size: 12px; text-align: center; overflow-wrap: anywhere; }
+.board-tip { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 0 12px 10px; padding: 9px 12px; border: 1px solid rgba(251, 191, 36, .32); border-radius: 10px; background: rgba(251, 191, 36, .08); color: #fbbf24; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.board-tip button { flex: none; border: 1px solid rgba(251, 191, 36, .45); border-radius: 7px; padding: 4px 10px; background: transparent; color: #fde68a; font: inherit; font-size: 12px; cursor: pointer; }
 .nav-actions { display: flex; align-items: center; gap: 14px; }
 .room-btn {
   padding: 2px 9px;

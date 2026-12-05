@@ -67,8 +67,9 @@ const ERR_MSG = {
   error: '登录过程出错，请重试',
 }
 
+function readSession(key) { try { return sessionStorage.getItem(key) } catch { return null } }
 function targetPath() {
-  return safeLoginTarget(route.query.to || sessionStorage.getItem('ws_login_to'))
+  return safeLoginTarget(route.query.to || readSession('ws_login_to'))
 }
 
 watch(()=>userStore.ready && userStore.isLoggedIn,(loggedIn)=>{
@@ -77,7 +78,10 @@ watch(()=>userStore.ready && userStore.isLoggedIn,(loggedIn)=>{
 watch(()=>userStore.ready,()=>tryAutomaticLogin())
 
 function tryAutomaticLogin() {
-  if (loading.value || route.query.k || !canAutoDingLogin({userAgent:navigator.userAgent,ready:userStore.ready,loggedIn:userStore.isLoggedIn,hasError:Boolean(route.query.e || err.value),session:sessionStorage,local:localStorage})) return
+  let session = null, local = null
+  try { session = sessionStorage } catch {}
+  try { local = localStorage } catch {}
+  if (loading.value || route.query.k || !canAutoDingLogin({userAgent:navigator.userAgent,ready:userStore.ready,loggedIn:userStore.isLoggedIn,hasError:Boolean(route.query.e || err.value),session,local})) return
   try { sessionStorage.setItem('ws_ding_auto_attempt','1') } catch { return }
   login(true)
 }
@@ -120,12 +124,12 @@ async function login(automatic = false) {
   loading.value = true
   try {
     if (automatic !== true) {
-      localStorage.removeItem('ws_ding_auto_disabled')
-      sessionStorage.removeItem('ws_ding_guest')
-      sessionStorage.setItem('ws_ding_auto_attempt','1')
+      try { localStorage.removeItem('ws_ding_auto_disabled') } catch {}
+      try { sessionStorage.removeItem('ws_ding_guest') } catch {}
+      try { sessionStorage.setItem('ws_ding_auto_attempt','1') } catch {}
     }
     const to = String(route.query.to || '')
-    sessionStorage.setItem('ws_login_to', safeLoginTarget(to))
+    try { sessionStorage.setItem('ws_login_to', safeLoginTarget(to)) } catch {}
     await startDingLogin({ canRedirect: () => !disposed && request === loginGeneration })
     // 成功会整页跳走，这里不用收尾
   } catch (e) {

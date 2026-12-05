@@ -124,8 +124,8 @@
       <van-cell title="洗衣助手" label="问机器状态，查看洗衣记录" is-link to="/assistant" class="settings-destination settings-assistant">
         <template #icon><van-icon name="chat-o" class="destination-icon" /></template>
       </van-cell>
-      <AssistantMemorySettings :key="userStore.token" />
-      <McpTokenSettings :key="'mcp-' + userStore.token" />
+      <AssistantMemorySettings :key="userStore.user?.id || ''" />
+      <McpTokenSettings :key="'mcp-' + (userStore.user?.id || '')" />
     </van-cell-group>
     </details>
 
@@ -185,8 +185,8 @@ const pushSubscribed=ref(false)
 const announcementsOn=ref(true),announcementSaving=ref(false)
 const telemetryOn=ref(telemetryEnabled()),dnt=navigator.doNotTrack==='1'
 function setTelemetry(on){setTelemetryEnabled(on);telemetryOn.value=telemetryEnabled()}
-async function setAnnouncements(on){announcementSaving.value=true;try{const d=await api('/api/user/announcements',{method:'PATCH',body:{enabled:on}});announcementsOn.value=d.enabled;localStorage.setItem(`ws_announcements:${user.value?.id||'guest'}`,JSON.stringify(d))}catch(e){showToast(e.message)}finally{announcementSaving.value=false}}
-onMounted(async()=>{try{announcementsOn.value=(await api('/api/user/announcements')).enabled}catch{};try{const reg=await navigator.serviceWorker?.getRegistration();const sub=await reg?.pushManager?.getSubscription();pushSubscribed.value=!!sub;pushText.value=sub?'重新同步订阅':Notification.permission==='denied'?'通知已被浏览器阻止':'开启通知'}catch{}})
+async function setAnnouncements(on){announcementSaving.value=true;try{const d=await api('/api/user/announcements',{method:'PATCH',body:{enabled:on}});announcementsOn.value=d.enabled;try{localStorage.setItem(`ws_announcements:${user.value?.id||'guest'}`,JSON.stringify(d))}catch{}}catch(e){showToast(e.message)}finally{announcementSaving.value=false}}
+onMounted(async()=>{try{announcementsOn.value=(await api('/api/user/announcements')).enabled}catch{};try{const reg=await navigator.serviceWorker?.getRegistration();const sub=await reg?.pushManager?.getSubscription();pushSubscribed.value=!!sub;pushText.value=sub?'重新同步订阅':typeof Notification!=='undefined'&&Notification.permission==='denied'?'通知已被浏览器阻止':'开启通知'}catch{}})
 async function unsubscribePush(){if(pushLoading.value)return;pushLoading.value=true;try{const reg=await navigator.serviceWorker.getRegistration();const sub=await reg?.pushManager.getSubscription();if(sub){await api('/api/push/unsubscribe',{method:'POST',body:{endpoint:sub.endpoint}});await sub.unsubscribe()}pushSubscribed.value=false;pushText.value='开启通知';showToast('浏览器通知已关闭')}catch(e){showToast(e.message)}finally{pushLoading.value=false}}
 
 
@@ -300,6 +300,7 @@ function compressImage(file) {
         c.width = S
         c.height = S
         const ctx = c.getContext('2d')
+        if (typeof ctx.fillRect === 'function') { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, S, S) }
         const side = Math.min(img.width, img.height)
         ctx.drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, S, S)
         URL.revokeObjectURL(url)
@@ -445,6 +446,7 @@ async function subscribePush() {
     const key = await vapidPublic()
     if (!key) throw new Error('服务端未配置推送密钥（VAPID）')
 
+    if (typeof Notification === 'undefined') throw new Error('当前浏览器不支持系统通知')
     if(Notification.permission==='denied')throw new Error('通知已被浏览器阻止，请在站点权限中允许后重试')
     const permission = Notification.permission==='granted'?'granted':await withTimeout(Notification.requestPermission(), 20000, '等待授权超时')
     if (permission !== 'granted') throw new Error('通知权限未开启')

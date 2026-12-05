@@ -72,7 +72,7 @@ export function registerPermissionMiddleware(app,{store,env={},readStore,authent
       const messageId=c.req.path.split('/').at(-1)
       const messages=await store.get('messages:'+(env.BUILDING_ID||'b1'),[])
       const message=messages.find(row=>row.id===messageId)
-      if(message&&message.userId!==user.id)resource='adminMessages'
+      if(message&&message.userId!==user?.id)resource='adminMessages'
     }
     const siteRead=c.get('preparedReadSite')||getSiteConfig(source)
     const [site]=await Promise.all([siteRead,c.req.path==='/api/tasks'&&readMethod(c.req.method)&&!temporary?source.get('meta:siteAdmins',[]):null])
@@ -129,7 +129,7 @@ export function registerPermissionMiddleware(app,{store,env={},readStore,authent
     }
     if(resource==='queue'&&c.req.method==='DELETE'&&!c.req.query('machineId')){
       const queue=await store.get('queue:'+bid,[])
-      targetCodes.push(...queue.filter(row=>row.userId===user.id).map(row=>dormOf(row.machineId)))
+      targetCodes.push(...queue.filter(row=>row.userId===user?.id).map(row=>dormOf(row.machineId)))
     }
     if(resource==='adminUsers'&&/^\/api\/admin\/users?\/[^/]+$/.test(c.req.path)){
       const target=await store.get('user:'+suffix,null)
@@ -170,7 +170,7 @@ export function registerPermissionMiddleware(app,{store,env={},readStore,authent
     if(c.res.status>=400||!c.res.headers.get('content-type')?.includes('application/json'))return
     const data=await c.res.clone().json().catch(()=>null)
     if(!data||typeof data!=='object')return
-    if(data.board){const board=data.board;if(resource==='adminDashboard')board.floors=cached?.board?.floors||[];board.floors=(board.floors||[]).map(f=>({...f,machines:(f.machines||[]).filter(m=>allowed(resolveMachineDorm(m,mapping?.mapping||{},site.buildings)))})).filter(f=>f.machines.length).map(f=>({...f,total:f.machines.length,...Object.fromEntries(['idle','occupied','faulty','unknown'].map(state=>[state,f.machines.filter(m=>m.state===state).length]))}));const all=board.floors.flatMap(f=>f.machines);for(const state of ['idle','occupied','faulty','unknown'])board[state]=all.filter(m=>m.state===state).length;board.total=all.length;if(board.slotMapping)board.slotMapping=Object.fromEntries(Object.entries(board.slotMapping).filter(([,id])=>allowed(dormOf(id))))}
+    if(data.board){const board=data.board;const countState=(list,state)=>list.filter(m=>m.state===state||(state==='occupied'&&m.state==='abnormal')).length;if(resource==='adminDashboard')board.floors=cached?.board?.floors||[];board.floors=(board.floors||[]).map(f=>({...f,machines:(f.machines||[]).filter(m=>allowed(resolveMachineDorm(m,mapping?.mapping||{},site.buildings)))})).filter(f=>f.machines.length).map(f=>({...f,total:f.machines.length,...Object.fromEntries(['idle','occupied','faulty','unknown'].map(state=>[state,countState(f.machines,state)]))}));const all=board.floors.flatMap(f=>f.machines);for(const state of ['idle','occupied','faulty','unknown'])board[state]=countState(all,state);board.total=all.length;if(board.slotMapping)board.slotMapping=Object.fromEntries(Object.entries(board.slotMapping).filter(([,id])=>allowed(dormOf(id))))}
     if(data.occupancy)data.occupancy=Object.fromEntries(Object.entries(data.occupancy).filter(([id])=>allowed(dormOf(id))))
     if(data.mapping){const wrapper=data.mapping.mapping?'mapping':null;const map=wrapper?data.mapping.mapping:data.mapping;const filtered=Object.fromEntries(Object.entries(map).filter(([,id])=>allowed(dormOf(id))));if(wrapper)data.mapping.mapping=filtered;else data.mapping=filtered}
     if(data.dormBuildings)data.dormBuildings=data.dormBuildings.filter(b=>allowed(b.code))

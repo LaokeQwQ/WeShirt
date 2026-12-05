@@ -2,15 +2,19 @@
 
 中继为浏览器提供真实 WebSocket 长连接。它每 4 秒从固定的应用后端读取频道版本号与自己的未读数量，只有变化时推送失效事件；浏览器收到事件后仍通过原 HTTP API 获取消息。**内部仍有轻量轮询，不是数据库端到端事件推送。** 无连接时不读取后端，页面隐藏时客户端应关闭连接。
 
-## 已核实的部署条件
+## 已核实的部署形态
 
-当前环境有对象存储和 PostgreSQL 后端，没有可用的传统 NoSQL 数据库，也未开通云托管。传统 `collection.watch()` 只适用于文档型数据库，不能将存储能力当作 Mongo 能力。改用 PG 实时订阅需要单独整合数据库权限与身份，目前不作为部署前置条件。
+当前生产环境运行在单机 VPS + PostgreSQL，WebSocket 中继由 `tools/vps/index.mjs` 直接在主服务进程内挂载到 `/channel`：
 
-CloudBase Web 云函数支持 `type: HTTP`、`protocolType: WS`，服务监听 9000。平台每条连接对应独立实例，因此进程内 `Map` 无法广播到其他实例。本中继从固定后端读取共享版本号，可以跨实例工作，无需新建数据库、Redis 或容器。长连接占用函数运行时间和并发额度；应监控实际用量。
+- 中继与 API 共享同一进程与同源域名（`wss://<origin>/channel`），读取 `/api/messages/realtime/state` 时直接走内存内 `service.fetch`，不经公网或反代回环。
+- 并发连接上限由 `WESHIRT_WS_MAX_SESSIONS` 控制，默认 256（合法范围 1–4096）；单用户最多同时保持 2 条连接租约，并在进程内维护租约状态，避免每 4 秒轮询造成 PostgreSQL 写放大。
+- 中继仍每 4 秒检查频道版本号与未读数量，仅在变化时推送失效事件，客户端再经已鉴权 HTTP API 拉取消息正文。
+
+仓库同时保留了早期独立 CloudBase Web 云函数部署路径（`type: HTTP`、`protocolType: WS`，监听 9000 端口，默认单实例连接上限 8）。该模式下平台每条连接可能落在不同实例，因此中继经固定 HTTPS 后端读写持久化连接租约与共享版本号，仍可跨实例工作。
 
 ## 协议与边界
 
-1. 浏览器用真实用户 Bearer 请求 `GET /api/messages/realtime?channel=...`。后端返回 `{enabled,url,protocol,ticket,expiresAt}`。未配置时保持 HTTP 轮询。
+1. 客户端用真实用户 Bearer 请求 `GET /api/messages/realtime?channel=...`。后端返回 `{ enabled, url, protocol, ticket, expiresAt, expiresIn, serverNow }`（保留毫秒时间戳 `expiresAt` 的同时提供相对有效期 `expiresIn` 与服务端当前时间 `serverNow`，便于消除客户端本机时钟偏差）。未配置时返回 `{ enabled: false, fallbackIntervalMs: 45000 }` 并保持 HTTP 轮询。
 2. 浏览器执行 `new WebSocket(url, 'weshirt.channel.v1')`，连接 URL 不携带票据；打开后发送 `{type:'authenticate',ticket}`。
 3. 中继只请求配置中的固定 HTTPS 后端 `/api/messages/realtime/state`，票据放 Authorization 头，同时生成每连接独立的 `X-Community-WS-Connection: <24hex>`。后端校验独立 `COMMUNITY_WS_GATEWAY_SECRET`、120 秒有效期、账号启用、频道权限和最多 2 条连接租约；不能仅以可复用的 ticket nonce 计数。中继的票据解析只作格式预筛，不能替代签名校验。断开时向固定 `/api/messages/realtime/release` 发同样两个头的无 body POST，最多等待 1 秒，失败由短租约到期回收。客户端不能指定连接 ID。
 4. 首次通过后中继发送 `{type:'ready',channel,expiresAt,revision,inboxCount}`；客户端应补拉消息。之后 revision 或 inboxCount 变化才发送 `{type:'channel.changed',channel,revision,inboxCount}`。中继不接触或转发消息正文、用户身份、媒体或通知收件人。
@@ -18,7 +22,7 @@ CloudBase Web 云函数支持 `type: HTTP`、`protocolType: WS`，服务监听 9
 
 安全约束包括精确 Origin 白名单、禁止查询参数票据、首帧 5 秒认证期限、4096 字节帧/响应上限、3.5 秒后端超时、禁跳转、固定出站地址、慢连接关闭和最多 3 次连续失败。中继不保存 AUTH_SECRET、WS 签名密钥或 CloudBase/CAM 凭证，不输出原始异常、地址、请求体或票据。部署者只允许受信任管理员修改出站 origin。
 
-## 安装和部署
+## 独立云函数安装和部署（旧版兼容路径）
 
 代码目录：`tools/cloudbase-fn/weshirt-channel-gateway/`。根项目开发依赖包含 `ws`，CI 按根 lockfile 安装后构建，无需测试时联网安装：
 

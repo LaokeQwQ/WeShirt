@@ -10,7 +10,7 @@ import { deleteAssistantUserData } from './assistant.js'
 
 import { json, apiErr, nowISO, safeErrorCategory } from '../packages/core/util.js'
 import { normalizeAvatar, normalizeAvatarUrl } from '../packages/core/profile.js'
-import { verifyAdminSession, issueAdminSession, verifyRequestUser } from '../packages/core/auth.js'
+import { verifyAdminSession, issueAdminSession, verifyRequestUser, timingSafeEqual } from '../packages/core/auth.js'
 import { getUserIdentity } from '../packages/core/identity.js'
 import { withOperationLock } from '../packages/core/operations.js'
 import { resolveBroadcastTargets } from '../packages/core/group-broadcast.js'
@@ -18,9 +18,48 @@ import { DORM_BUILDINGS, normalizeDormBuilding, normalizeKnownDormBuilding, dorm
 import { computeLeftMin } from '../packages/core/machines.js'
 import { resolveMachineKind } from '../packages/core/machine-kind.js'
 import { getUserPermissions } from '../packages/core/permissions.js'
-import { adminUsersCsv } from './admin-user-export.js'
+import { adminUsersCsv, csvCell } from './admin-user-export.js'
 import { machineLabels } from '../packages/core/machine-labels.js'
 import { readCalibrationSettings, projectCalibratedBoard } from '../packages/core/machine-time-calibration.js'
+import { withTaskMutation } from './task-mutation-lock.js'
+import { createCommunityMedia } from './community-media.js'
+
+const adminLoginAttempts = new WeakMap()
+const ADMIN_LOGIN_WINDOW_MS = 5 * 60 * 1000
+const ADMIN_LOGIN_MAX_FAILS = 10
+
+function adminLoginRateKey(c) {
+  return (c.req.header('x-forwarded-for') || c.req.header('cf-connecting-ip') || '').split(',')[0].trim() || 'local'
+}
+
+function getAdminLoginMap(store) {
+  let map = adminLoginAttempts.get(store)
+  if (!map) adminLoginAttempts.set(store, (map = new Map()))
+  return map
+}
+
+function checkAdminLoginLimit(store, key, now = Date.now()) {
+  const map = getAdminLoginMap(store)
+  const recent = (map.get(key) || []).filter((ts) => now - ts < ADMIN_LOGIN_WINDOW_MS)
+  if (recent.length) map.set(key, recent)
+  else map.delete(key)
+  if (recent.length >= ADMIN_LOGIN_MAX_FAILS) {
+    return Math.max(1, Math.ceil((ADMIN_LOGIN_WINDOW_MS - (now - recent[0])) / 1000))
+  }
+  return 0
+}
+
+function recordAdminLoginFailure(store, key, now = Date.now()) {
+  const map = getAdminLoginMap(store)
+  const recent = (map.get(key) || []).filter((ts) => now - ts < ADMIN_LOGIN_WINDOW_MS)
+  recent.push(now)
+  if (!map.has(key) && map.size >= 512) map.delete(map.keys().next().value)
+  map.set(key, recent)
+}
+
+function clearAdminLoginFailures(store, key) {
+  getAdminLoginMap(store).delete(key)
+}
 
 // 管理鉴权：两种凭据都收
 //   1) 原始 ADMIN_TOKEN —— 脚本/自检/同步密钥场景，长期有效，别外传
@@ -31,7 +70,7 @@ async function checkAdmin(c, env) {
   if (expect.length < 8) return false
   const token = c.req.header('x-admin-token') || c.req.query('token')
   if (!token) return false
-  if (token === expect) return true
+  if (timingSafeEqual(token, expect)) return true
   // 会话票据：签名对、没过期、role=admin
   const payload = await verifyAdminSession(token, (env && env.AUTH_SECRET) || '')
   return Boolean(payload && !payload.accessCodeId)
@@ -74,6 +113,84 @@ function publicUserForAdmin(u, opts = {}) {
 
 export function registerAdminRoutes(app, { store, env, authorize }) {
   const guard = async (c) => ((await (authorize ? authorize(c) : checkAdmin(c,env))) ? null : apiErr('unauthorized', '口令不对', 401))
+  const mediaService = createCommunityMedia({ store })
+
+  async function bumpAffectedMessageChannels(messages) {
+    const channels = new Set()
+    for (const m of messages || []) {
+      if (!m || m.machineId) continue
+      channels.add(m.channel || m.dormBuilding || 'public')
+    }
+    for (const ch of channels) {
+      await store.put('community:revision:' + ch, crypto.randomUUID()).catch(() => {})
+    }
+  }
+
+  async function cleanupMessageMedia(messages) {
+    for (const m of messages || []) {
+      if (m?.media?.id) await mediaService.remove(m.media.id).catch(() => {})
+    }
+  }
+
+  // 统一清理单个用户的全部关联数据，避免多个删除入口遗漏索引、权限、占用或排队。
+  async function purgeUserRecords(bid, id, user, { deleteMessages = false } = {}) {
+    await deleteAssistantUserData(store, id)
+    if (user.dingUserId) await store.del(`userByDing:${user.dingUserId}`).catch(() => {})
+    if (user.dingUnionId) await store.del(`userByUnionId:${user.dingUnionId}`).catch(() => {})
+    if (user.takeCode) await store.del(`takeCode:${user.takeCode}`).catch(() => {})
+    await store.del(`tasks:${id}`).catch(() => {})
+    await store.del(`access:user:${id}`).catch(() => {})
+
+    const devs = await store.list('userByDevice:').catch(() => [])
+    let unboundDevices = 0
+    for (const e of Array.isArray(devs) ? devs : []) {
+      if (e && e.value === id) {
+        await store.del(e.key).catch(() => {})
+        unboundDevices++
+      }
+    }
+
+    let occupancyCleared = 0
+    await withTaskMutation(store, bid, async () => {
+      const occ = (await store.get(`occupancy:${bid}`, {})) || {}
+      const next = { ...(typeof occ === 'object' ? occ : {}) }
+      for (const [mid, v] of Object.entries(next)) {
+        if (v && v.userId === id) {
+          delete next[mid]
+          occupancyCleared++
+        }
+      }
+      if (occupancyCleared) await store.put(`occupancy:${bid}`, next)
+    }).catch(() => {})
+
+    await withOperationLock(store, `queue:${bid}`, async () => {
+      const q = (await store.get(`queue:${bid}`, [])) || []
+      const arr = Array.isArray(q) ? q : []
+      const kept = arr.filter((x) => x && x.userId !== id)
+      if (kept.length !== arr.length) await store.put(`queue:${bid}`, kept)
+    }).catch(() => {})
+
+    let removedMessages = 0
+    if (deleteMessages) {
+      let deletedRows = []
+      await withOperationLock(store, `messages:${bid}`, async () => {
+        const list = await store.get(`messages:${bid}`, [])
+        const arr = Array.isArray(list) ? list : []
+        deletedRows = arr.filter((m) => m && m.userId === id)
+        if (!deletedRows.length) return
+        const kept = arr.filter((m) => !m || m.userId !== id)
+        removedMessages = deletedRows.length
+        await store.put(`messages:${bid}`, kept)
+      })
+      if (deletedRows.length) {
+        await cleanupMessageMedia(deletedRows)
+        await bumpAffectedMessageChannels(deletedRows)
+      }
+    }
+
+    await store.del(`user:${id}`)
+    return { unboundDevices, occupancyCleared, removedMessages }
+  }
   // 用户数据操作与成员授权共用锁，避免校验后目标被同时晋升而绕过角色保护。
   const mutateUser = (c, id, action, operation) => withOperationLock(store, 'site-config', async () => {
     if(c.get('temporaryAdminAccess')){
@@ -121,37 +238,7 @@ export function registerAdminRoutes(app, { store, env, authorize }) {
         return apiErr('need_force', '这是已绑定钉钉的真实账号，确认删除请带 force=1', 409)
       }
 
-      await deleteAssistantUserData(store,id)
-      await store.del(`user:${id}`)
-      if (u.dingUserId) await store.del(`userByDing:${u.dingUserId}`).catch(() => {})
-      if (u.dingUnionId) await store.del(`userByUnionId:${u.dingUnionId}`).catch(() => {})
-      if (u.takeCode) await store.del(`takeCode:${u.takeCode}`).catch(() => {})
-      await store.del(`tasks:${id}`).catch(() => {})
-
-      // 设备绑定要扫一遍（key 是设备密钥，不在用户记录里）
-      const devs = await store.list('userByDevice:').catch(() => [])
-      let unbound = 0
-      for (const e of Array.isArray(devs) ? devs : []) {
-        if (e && e.value === id) {
-          await store.del(e.key).catch(() => {})
-          unbound++
-        }
-      }
-
-      // 占用与排队：只删他占的那些
-      const occ = (await store.get(`occupancy:${buildingId}`, {})) || {}
-      let occChanged = 0
-      for (const [mid, v] of Object.entries(occ)) {
-        if (v && v.userId === id) {
-          delete occ[mid]
-          occChanged++
-        }
-      }
-      if (occChanged) await store.put(`occupancy:${buildingId}`, occ).catch(() => {})
-
-      const q = (await store.get(`queue:${buildingId}`, [])) || []
-      const q2 = q.filter((x) => x && x.userId !== id)
-      if (q2.length !== q.length) await store.put(`queue:${buildingId}`, q2).catch(() => {})
+      const { unboundDevices: unbound, occupancyCleared: occChanged } = await purgeUserRecords(buildingId, id, u, { deleteMessages: false })
 
       await auditAdmin(c, {
         type: 'admin',
@@ -178,6 +265,11 @@ export function registerAdminRoutes(app, { store, env, authorize }) {
 
   app.post('/api/admin/login', async (c) => {
     try {
+      const rateKey = adminLoginRateKey(c)
+      const retryAfter = checkAdminLoginLimit(store, rateKey)
+      if (retryAfter > 0) {
+        return json({ error: { code: 'too_many', message: '登录尝试过多，请稍后再试' } }, 429, { 'Retry-After': String(retryAfter) })
+      }
       const body = await c.req.json().catch(() => ({}))
       const token = String(body.token || '').trim()
       const expect = String(env.ADMIN_TOKEN || '').trim()
@@ -186,18 +278,24 @@ export function registerAdminRoutes(app, { store, env, authorize }) {
         if (!service) return apiErr('not_configured', '临时口令尚未配置', 503)
         try {
           const result = await service.login(token, (await getSiteConfig(store)).buildings, sessionTtlMs)
-          if (!result) return apiErr('unauthorized', '口令不对', 401)
+          if (!result) {
+            recordAdminLoginFailure(store, rateKey)
+            return apiErr('unauthorized', '口令不对', 401)
+          }
+          clearAdminLoginFailures(store, rateKey)
           await auditAdmin(c, { type: 'admin', action: '临时口令登录', target: '临时管理员' })
           return json({ ok: true, ...result }, 200, { 'Cache-Control': 'no-store' })
         } catch(error) { return apiErr(error.code || 'unavailable', error.status ? error.message : '登录暂不可用', error.status || 503) }
       }
       if (expect.length < 8) return apiErr('not_configured', '后台口令未配置', 503)
-      if (!token || token !== expect) {
+      if (!token || !timingSafeEqual(token, expect)) {
+        recordAdminLoginFailure(store, rateKey)
         await auditAdmin(c, { type: 'admin', action: '后台登录失败', level: 'warn', target: c.req.header('cf-connecting-ip') || '' })
         return apiErr('unauthorized', '口令不对', 401)
       }
       const session = await issueAdminSession(env.AUTH_SECRET, sessionTtlMs)
       if (!session) return apiErr('not_configured', 'AUTH_SECRET 未配置或太短，无法签发会话', 503)
+      clearAdminLoginFailures(store, rateKey)
       await auditAdmin(c, { type: 'admin', action: '后台登录', target: '会话 12 小时' })
       return json({ ok: true, session, expAt: Date.now() + sessionTtlMs, ttlMs: sessionTtlMs })
     } catch (e) {
@@ -212,7 +310,8 @@ export function registerAdminRoutes(app, { store, env, authorize }) {
       if (bad) return bad
       const token = c.req.header('x-admin-token') || c.req.query('token')
       const payload = await verifyAdminSession(token, env.AUTH_SECRET || '')
-      const rawOk = token && token === String(env.ADMIN_TOKEN || '').trim()
+      const expect = String(env.ADMIN_TOKEN || '').trim()
+      const rawOk = Boolean(token && expect.length >= 8) && timingSafeEqual(token, expect)
       const temporary = c.get('temporaryAdminAccess')
       return json({
         ok: true,
@@ -295,19 +394,18 @@ export function registerAdminRoutes(app, { store, env, authorize }) {
         level: c.req.query('level') || '',
         limit: 500,
       })
-      const esc = (v) => `"${String(v == null ? '' : v).replace(/"/g, '""')}"`
-      const rows = [['时间', '类型', '级别', '动作', '账号', '昵称', '对象', '详情'].join(',')]
+      const rows = [['时间', '类型', '级别', '动作', '账号', '昵称', '对象', '详情'].map(csvCell).join(',')]
       for (const e of r.events) {
         rows.push(
           [
-            esc(e.at),
-            esc(mod.AUDIT_TYPES[e.type] || e.type),
-            esc(e.level),
-            esc(e.action),
-            esc(e.actorId),
-            esc(e.actorNick),
-            esc(e.target),
-            esc(e.detail ? JSON.stringify(e.detail) : ''),
+            csvCell(e.at),
+            csvCell(mod.AUDIT_TYPES[e.type] || e.type),
+            csvCell(e.level),
+            csvCell(e.action),
+            csvCell(e.actorId),
+            csvCell(e.actorNick),
+            csvCell(e.target),
+            csvCell(e.detail ? JSON.stringify(e.detail) : ''),
           ].join(',')
         )
       }
@@ -423,14 +521,14 @@ export function registerAdminRoutes(app, { store, env, authorize }) {
 
       const probeOne = async (acc, i) => {
         const t0 = Date.now()
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+        const timer = controller ? setTimeout(() => controller.abort(), 6000) : null
         try {
-          const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
-          const timer = controller ? setTimeout(() => controller.abort(), 6000) : null
           const res = await fetch(`${base}/position/floorCodeList?positionId=${encodeURIComponent(pid)}`, {
             headers: acc.headers,
             signal: controller ? controller.signal : undefined,
           })
-          if (timer) clearTimeout(timer)
+          await res.body?.cancel?.().catch?.(() => {})
           const ms = Date.now() - t0
           // 401/403 = token 失效；405/429 = 被限流；其它非 2xx = 上游异常
           const alive = res.ok
@@ -451,6 +549,8 @@ export function registerAdminRoutes(app, { store, env, authorize }) {
             ms: Date.now() - t0,
             hint: safeErrorCategory(e),
           }
+        } finally {
+          if (timer) clearTimeout(timer)
         }
       }
 
@@ -788,20 +888,7 @@ export function registerAdminRoutes(app, { store, env, authorize }) {
 
   async function deleteManagedUser(c, id, user) {
     const bid = buildingIdOf(c)
-    const list = await store.get('messages:' + bid, [])
-    const kept = (Array.isArray(list) ? list : []).filter((message) => message.userId !== id)
-    const removedMessages = (Array.isArray(list) ? list.length : 0) - kept.length
-    if (user.dingUserId) await store.del('userByDing:' + user.dingUserId)
-    if (user.dingUnionId) await store.del('userByUnionId:' + user.dingUnionId)
-    if (user.takeCode) await store.del('takeCode:' + user.takeCode)
-    await deleteAssistantUserData(store, id)
-    for (const entry of await store.list('userByDevice:')) if (entry?.value === id) await store.del(entry.key)
-    if (removedMessages) await store.put('messages:' + bid, kept)
-    const queue = await store.get('queue:' + bid, [])
-    if (Array.isArray(queue)) await store.put('queue:' + bid, queue.filter((item) => item?.userId !== id))
-    await store.del('tasks:' + id)
-    await store.del('access:user:' + id)
-    await store.del('user:' + id)
+    const { removedMessages } = await purgeUserRecords(bid, id, user, { deleteMessages: true })
     await auditAdmin(c, { action: '删除用户', target: id, level: 'warn', detail: { removedMessages, dingBound: Boolean(user.dingUserId) } })
     return json({ ok: true, removedMessages })
   }
@@ -908,7 +995,7 @@ export function registerAdminRoutes(app, { store, env, authorize }) {
     }
   })
 
-  // 删除用户：连带清掉 userByDing 索引，并把他在留言板里的留言一并移除
+  // 删除用户：复用统一清理逻辑，完整清理索引、设备、权限、任务、占用、排队与留言
   app.delete('/api/admin/user/:id', async (c) => {
     try {
       const bad = await guard(c)
@@ -916,30 +1003,17 @@ export function registerAdminRoutes(app, { store, env, authorize }) {
       const id = safeId(c.req.param('id'))
       if (!id) return apiErr('bad_param', 'id 不合法')
       return mutateUser(c, id, 'delete', async () => {
-      const u = await store.get(`user:${id}`, null)
-      if (!u) return apiErr('not_found', '用户不存在', 404)
-      if (u.dingUserId) await store.del(`userByDing:${u.dingUserId}`)
-      await deleteAssistantUserData(store,id)
-      await store.del(`user:${id}`)
-
-      // 顺手清留言（否则留言板上会留下无主昵称）
-      const bid = buildingIdOf(c)
-      const list = await store.get(`messages:${bid}`, [])
-      const arr = Array.isArray(list) ? list : []
-      const kept = arr.filter((m) => m.userId !== id)
-      const removedMessages = arr.length - kept.length
-      if (removedMessages) await store.put(`messages:${bid}`, kept)
-
-      // 任务与提醒计数也一并清掉，避免任务里挂着已删用户
-      await store.del(`tasks:${id}`)
-
-      await auditAdmin(c, {
-        action: '删除用户',
-        target: `${u.nick || ''}（${id}）`,
-        level: 'warn',
-        detail: { removedMessages, dingBound: Boolean(u.dingUserId) },
-      })
-      return json({ ok: true, removedMessages })
+        const u = await store.get(`user:${id}`, null)
+        if (!u) return apiErr('not_found', '用户不存在', 404)
+        const bid = buildingIdOf(c)
+        const { removedMessages } = await purgeUserRecords(bid, id, u, { deleteMessages: true })
+        await auditAdmin(c, {
+          action: '删除用户',
+          target: `${u.nick || ''}（${id}）`,
+          level: 'warn',
+          detail: { removedMessages, dingBound: Boolean(u.dingUserId) },
+        })
+        return json({ ok: true, removedMessages })
       })
     } catch (e) {
       return apiErr('internal', '服务暂时不可用，请稍后重试', 500)
@@ -970,12 +1044,22 @@ export function registerAdminRoutes(app, { store, env, authorize }) {
       const id = safeId(c.req.param('id'))
       if (!id) return apiErr('bad_param', 'id 不合法')
       const bid = buildingIdOf(c)
-      const list = await store.get(`messages:${bid}`, [])
-      const arr = Array.isArray(list) ? list : []
-      const kept = arr.filter((m) => m.id !== id)
-      if (kept.length === arr.length) return apiErr('not_found', '留言不存在', 404)
-      await store.put(`messages:${bid}`, kept)
-      return json({ ok: true, total: kept.length })
+      let removed = null
+      let total = 0
+      const notFound = await withOperationLock(store, `messages:${bid}`, async () => {
+        const list = await store.get(`messages:${bid}`, [])
+        const arr = Array.isArray(list) ? list : []
+        removed = arr.find((m) => m.id === id) || null
+        if (!removed) return true
+        const kept = arr.filter((m) => m.id !== id)
+        total = kept.length
+        await store.put(`messages:${bid}`, kept)
+        return false
+      })
+      if (notFound) return apiErr('not_found', '留言不存在', 404)
+      await cleanupMessageMedia([removed])
+      await bumpAffectedMessageChannels([removed])
+      return json({ ok: true, total })
     } catch (e) {
       return apiErr('internal', '服务暂时不可用，请稍后重试', 500)
     }
@@ -987,10 +1071,17 @@ export function registerAdminRoutes(app, { store, env, authorize }) {
       const bad = await guard(c)
       if (bad) return bad
       const bid = buildingIdOf(c)
-      const list = await store.get(`messages:${bid}`, [])
-      const n = Array.isArray(list) ? list.length : 0
-      await store.put(`messages:${bid}`, [])
-      return json({ ok: true, removed: n })
+      let removedRows = []
+      await withOperationLock(store, `messages:${bid}`, async () => {
+        const list = await store.get(`messages:${bid}`, [])
+        removedRows = Array.isArray(list) ? list : []
+        await store.put(`messages:${bid}`, [])
+      })
+      if (removedRows.length) {
+        await cleanupMessageMedia(removedRows)
+        await bumpAffectedMessageChannels(removedRows)
+      }
+      return json({ ok: true, removed: removedRows.length })
     } catch (e) {
       return apiErr('internal', '服务暂时不可用，请稍后重试', 500)
     }
@@ -1081,18 +1172,25 @@ export function registerAdminRoutes(app, { store, env, authorize }) {
       const id = safeId(c.req.param('id'))
       if (!id) return apiErr('bad_param', 'id 不合法')
       const bid = buildingIdOf(c)
-      const occ = (await store.get(`occupancy:${bid}`, {})) || {}
-      if (!occ[id]) return apiErr('not_found', '这台机器没有本地登记', 404)
-      delete occ[id]
-      await store.put(`occupancy:${bid}`, occ)
-      // 顺带清掉提醒计数，避免下次登记时带着旧计数
-      await store.del(`urgecount:${bid}:${id}`)
-      await store.del(`urge:${bid}:${id}`)
+      let wasUser = null
+      const missing = await withTaskMutation(store, bid, async () => {
+        const occ = (await store.get(`occupancy:${bid}`, {})) || {}
+        if (!occ[id]) return true
+        wasUser = occ[id].userId || null
+        const next = { ...occ }
+        delete next[id]
+        await store.put(`occupancy:${bid}`, next)
+        // 顺带清掉提醒计数，避免下次登记时带着旧计数
+        await store.del(`urgecount:${bid}:${id}`)
+        await store.del(`urge:${bid}:${id}`)
+        return false
+      })
+      if (missing) return apiErr('not_found', '这台机器没有本地登记', 404)
       await auditAdmin(c, {
         action: '清除占用登记',
         target: id,
         level: 'warn',
-        detail: { wasUser: occ[id] && occ[id].userId },
+        detail: { wasUser },
       })
       return json({ ok: true })
     } catch (e) {
@@ -1108,11 +1206,13 @@ export function registerAdminRoutes(app, { store, env, authorize }) {
       const id = safeId(c.req.param('id'))
       if (!id) return apiErr('bad_param', 'id 不合法')
       const bid = buildingIdOf(c)
-      const queue = (await store.get(`queue:${bid}`, [])) || []
-      const arr = Array.isArray(queue) ? queue : []
-      const kept = arr.filter((q) => q.machineId !== id)
-      const removed = arr.length - kept.length
-      await store.put(`queue:${bid}`, kept)
+      const removed = await withOperationLock(store, `queue:${bid}`, async () => {
+        const queue = (await store.get(`queue:${bid}`, [])) || []
+        const arr = Array.isArray(queue) ? queue : []
+        const kept = arr.filter((q) => q.machineId !== id)
+        await store.put(`queue:${bid}`, kept)
+        return arr.length - kept.length
+      })
       return json({ ok: true, removed })
     } catch (e) {
       return apiErr('internal', '服务暂时不可用，请稍后重试', 500)

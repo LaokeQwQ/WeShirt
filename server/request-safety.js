@@ -160,6 +160,7 @@ export function registerRequestSafety(app, { store, authenticate, now = () => Da
         return
       }
       let snapshot = null
+      let settled = false
       try {
         await next()
         snapshot = await snapshotResponse(c.res)
@@ -175,7 +176,18 @@ export function registerRequestSafety(app, { store, authenticate, now = () => Da
           const registrationRetry = c.req.method === 'POST' && c.req.path === '/api/tasks' && c.res.status >= 500
           await store.put(bucket, moderationPending || registrationRetry || [401, 403].includes(c.res.status) ? entries : [...entries, { scope, bodyHash, authHash, state: 'complete', snapshot, expiresAt: now() + CACHE_TTL }].slice(-CACHE_LIMIT))
         })
-      } finally { pending.delete(flightKey); decision.leader.resolve(snapshot) }
+        settled = true
+      } finally {
+        if (!settled) {
+          await withOperationLock(store, bucket, async () => {
+            const saved = await store.get(bucket, [])
+            const entries = (Array.isArray(saved) ? saved : []).filter((entry) => entry.expiresAt > now() && entry.scope !== scope)
+            await store.put(bucket, entries)
+          }).catch(() => {})
+        }
+        pending.delete(flightKey)
+        decision.leader.resolve(snapshot)
+      }
     } catch (error) {
       recordRequestFailure(c, error)
       const unavailable = error?.code === 'site_store_unavailable'

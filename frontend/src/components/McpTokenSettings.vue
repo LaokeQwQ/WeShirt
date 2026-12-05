@@ -29,16 +29,15 @@ import { useUserStore } from '../stores/user'
 
 const userStore = useUserStore()
 const owner = userStore.user?.id
-const credential = userStore.token
 const mcpTokenState = ref(null), mcpToken = ref(''), mcpLoading = ref(false), mcpWriting = ref(false), mcpError = ref('')
 let alive = true
 let mcpOpen = false
 let mcpRevision = 0
 
 function currentSession() {
-  return alive && userStore.ready && userStore.isLoggedIn && owner === userStore.user?.id && credential === userStore.token
+  return alive && userStore.ready && userStore.isLoggedIn && owner === userStore.user?.id
 }
-watch(() => [userStore.ready, userStore.user?.id, userStore.token], () => {
+watch(() => [userStore.ready, userStore.isLoggedIn, userStore.user?.id], () => {
   if (!currentSession()) resetMcpPanel()
 }, { flush: 'sync' })
 onUnmounted(() => { alive = false; resetMcpPanel() })

@@ -48,7 +48,8 @@ export function createVpsDatabase(connectionString, { onError } = {}) {
   }
   const pool = new pg.Pool({
     connectionString, max: 12, connectionTimeoutMillis: 4000, idleTimeoutMillis: 30_000,
-    statement_timeout: 6000, idle_in_transaction_session_timeout: 10000, application_name: 'weshirt-vps',
+    query_timeout: 8000, statement_timeout: 6000, idle_in_transaction_session_timeout: 10000,
+    keepAlive: true, keepAliveInitialDelayMillis: 10_000, application_name: 'weshirt-vps',
   })
   pool.on('error', () => onError?.('database_connection_lost'))
   return pool

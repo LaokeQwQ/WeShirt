@@ -67,11 +67,12 @@ const route = useRoute()
 const router = useRouter()
 const userStore = useUserStore()
 const dorm = useDormStore()
-const privateSession = computed(() => `${userStore.user?.id || ''}:${userStore.token || ''}`)
+const privateSession = computed(() => userStore.isLoggedIn ? String(userStore.user?.id || '') : '')
+const assistantSession = computed(() => userStore.ready && userStore.isLoggedIn ? `${userStore.user.id}:${userStore.token}` : '')
 watch(() => communityAccessKey(userStore), (owner) => communityViewCache.setSession(owner), { immediate: true, flush: 'sync' })
 watch(() => taskSessionKey(userStore), (session) => taskQuery.setSession(session), { immediate: true, flush: 'sync' })
 let assistantWarmup
-watch(() => userStore.ready ? privateSession.value : '', () => {
+watch(assistantSession, () => {
   clearTimeout(assistantWarmup)
   const verified = userStore.ready && userStore.isLoggedIn
   assistantData.setSession(verified ? userStore.user.id : '', verified ? userStore.token : '')
@@ -138,8 +139,10 @@ async function checkTakeConfirm() {
     if (!pending) return
     // 同一条任务本次会话只问一次（用户点「还没取」后别反复弹）
     const key = 'ws_take_asked'
-    if (sessionStorage.getItem(key) === pending.id) return
-    sessionStorage.setItem(key, pending.id)
+    try {
+      if (sessionStorage.getItem(key) === pending.id) return
+      sessionStorage.setItem(key, pending.id)
+    } catch { /* 存储不可用时仅靠内存本次会话去重 */ }
 
     const over = Number(pending.overdueMin)
     const when = over < 60 ? `${over} 分钟前` : `${Math.floor(over / 60)} 小时前`

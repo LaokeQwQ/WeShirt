@@ -54,7 +54,7 @@
         <article v-for="request in sent" :key="request.id" class="pickup"><div>请 {{ request.peer.nick }} 代取 <span class="status">{{ pickupState(request) }}</span></div><strong>{{ request.task.machineName || '任务暂不可用' }}</strong><p class="hint">{{ taskTime(request.task) }}</p></article>
       </section>
     </template>
-    <SocialInbox :thread-id="activeThread" @close="activeThread = ''" @updated="load" />
+    <SocialInbox :thread-id="activeThread" @close="closeThread" @updated="load" />
     <van-popup v-model:show="showCode" round closeable class="qr-popup">
       <div class="qr-content"><h2>{{ inviteKind === 'friend' ? '扫码添加好友' : '分享等衣' }}</h2><QRCode v-if="inviteUrl" :value="inviteUrl" :size="224" /><p class="hint">{{ inviteKind === 'friend' ? '对方扫码并确认后互相添加好友。' : '分享看板，不会自动添加好友。' }}<br />链接 24 小时有效。</p><van-button type="primary" size="small" @click="share">分享链接</van-button><p v-if="copyFailed" class="copy-link"><input :value="inviteUrl" readonly @focus="$event.target.select()" aria-label="复制邀请链接" /></p></div>
     </van-popup>
@@ -67,6 +67,8 @@ import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { showToast, showConfirmDialog } from 'vant'
 import { api, NEED_LOGIN } from '../api'
+import { loadBoard } from '../boardQuery'
+import { taskQuery, taskSessionKey } from '../taskQuery'
 import { useUserStore } from '../stores/user'
 import Avatar from '../components/Avatar.vue'
 import QRCode from '../components/QRCode.vue'
@@ -76,6 +78,7 @@ const route = useRoute()
 const router = useRouter()
 const user = useUserStore()
 const ticket = computed(() => typeof route.query.ticket === 'string' ? route.query.ticket : '')
+const routeThread = computed(() => typeof route.query.thread === 'string' ? route.query.thread : '')
 const preview = ref(null)
 const previewError = ref('')
 const friends = ref([])
@@ -94,6 +97,7 @@ const copyFailed = ref(false)
 const showLinkInput = ref(false)
 const inviteLink = ref('')
 const now = ref(Date.now())
+let clockOffset = 0
 let timer = null
 const pickupFriend=ref('')
 async function requestPickup(){if(busy.value||!pickupFriend.value)return;busy.value=true;try{await api('/api/social/pickup',{method:'POST',body:{friendId:pickupFriend.value,taskId:String(route.query.task)}});showToast('代取请求已发出');await router.replace('/social');await load()}catch(e){fail(e)}finally{busy.value=false}}
@@ -111,7 +115,9 @@ async function load() {
       if (disposed) return
       friends.value = data.friends || []; threads.value = data.threads || []
       received.value = requests.received || []; sent.value = requests.sent || []
-      now.value = Date.now(); error.value = ''
+      const serverTime = Date.parse(requests.serverNow || '')
+      if (Number.isFinite(serverTime)) clockOffset = serverTime - Date.now()
+      now.value = Date.now() + clockOffset; error.value = ''
     } catch (e) { if (!disposed) fail(e) } finally { loading.value = false }
   })()
   try { return await pending } finally { pending = null }
@@ -176,17 +182,46 @@ async function respondPickup(request, action) {
   if (actingId.value) return
   if (action === 'complete') { try { await showConfirmDialog({ title: '确认已取到衣物？', message: `确认已从「${request.task.machineName}」取走衣物后继续。对应任务将标记为已取。`, confirmButtonText: '已取到' }) } catch { return } }
   actingId.value = request.id
-  try { await api(`/api/social/pickups/${request.id}/respond`, { method: 'POST', body: { action } }); showToast(action === 'complete' ? '已确认代取，请与好友交接' : action === 'accept' ? '已接受' : '已告知好友'); await load() } catch (e) { fail(e) } finally { actingId.value = '' }
+  try {
+    await api(`/api/social/pickups/${request.id}/respond`, { method: 'POST', body: { action } })
+    if (action === 'complete') {
+      loadBoard.invalidate()
+      taskQuery.invalidate(taskSessionKey(user))
+    }
+    showToast(action === 'complete' ? '已确认代取，请与好友交接' : action === 'accept' ? '已接受' : '已告知好友')
+    await load()
+  } catch (e) { fail(e) } finally { actingId.value = '' }
 }
-function onVisible() { if (document.visibilityState === 'visible') { now.value = Date.now(); load() } }
+function closeThread() {
+  activeThread.value = ''
+  if (route.query.thread) {
+    const query = { ...route.query }
+    delete query.thread
+    router.replace({ path: '/social', query })
+  }
+}
+function stopTimer() { if (timer) clearInterval(timer); timer = null }
+function startTimer() {
+  stopTimer()
+  if (document.visibilityState === 'visible') {
+    timer = setInterval(() => { now.value = Date.now() + clockOffset; if (document.visibilityState === 'visible') load() }, 60000)
+  }
+}
+function onVisible() {
+  if (document.visibilityState === 'visible') { now.value = Date.now() + clockOffset; load(); startTimer() }
+  else stopTimer()
+}
 watch(ticket, loadPreview, { immediate: true })
+watch(() => [routeThread.value, user.isLoggedIn], ([threadId, loggedIn]) => {
+  if (loggedIn && threadId) activeThread.value = threadId
+}, { immediate: true })
 watch(() => user.isLoggedIn, (value) => { if (value) load() })
 onMounted(() => {
   load()
-  timer = setInterval(() => { now.value = Date.now(); if (document.visibilityState === 'visible') load() }, 60000)
+  startTimer()
   document.addEventListener('visibilitychange', onVisible)
 })
-onUnmounted(() => { disposed = true; if (timer) clearInterval(timer); document.removeEventListener('visibilitychange', onVisible) })
+onUnmounted(() => { disposed = true; stopTimer(); document.removeEventListener('visibilitychange', onVisible) })
 </script>
 
 <style scoped>

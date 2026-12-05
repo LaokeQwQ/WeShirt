@@ -93,7 +93,9 @@ async function choosePhoto(event) {
     const scale = Math.min(1, 2048 / Math.max(img.width, img.height), Math.sqrt(3800000 / (img.width * img.height)))
     const canvas = document.createElement('canvas')
     canvas.width = Math.max(1, Math.round(img.width * scale)); canvas.height = Math.max(1, Math.round(img.height * scale))
-    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height)
+    const ctx = canvas.getContext('2d')
+    if (typeof ctx.fillRect === 'function') { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height) }
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
     let compressed = ''
     for (const quality of [.82, .65, .45, .3]) { compressed = canvas.toDataURL('image/jpeg', quality); if (compressed.length < 600000) break }
     if (compressed.length >= 600000) throw new Error('照片较大，请缩小尺寸后重试')

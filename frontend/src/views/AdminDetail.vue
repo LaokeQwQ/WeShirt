@@ -225,6 +225,10 @@ const error = ref('')
 const savingUser = ref('')
 let usersRequest = 0
 let machinesRequest = 0
+let messagesRequest = 0
+let auditsRequest = 0
+let photoRequest = 0
+let logsRequest = 0
 let active = true
 
 const loading = ref(false)
@@ -326,7 +330,8 @@ async function exportUsers() {
     if (!response.ok) { const data = await response.json().catch(() => ({})); throw new Error(`${data.error?.message || '导出未完成'}（HTTP ${response.status}，事件 ${data.error?.eventId || response.headers.get('X-Event-ID') || 'client_' + crypto.randomUUID().replace(/-/g, '').slice(0, 24)}）`) }
     if (!active || token !== getToken() || session?.session !== getAdminSession()?.session) return
     const blob = await response.blob(), url = URL.createObjectURL(blob), link = document.createElement('a')
-    try { link.href = url; link.download = `weshirt-users-${new Date().toISOString().slice(0, 10)}.csv`; link.click() } finally { URL.revokeObjectURL(url) }
+    link.href = url; link.download = `weshirt-users-${new Date().toISOString().slice(0, 10)}.csv`; link.click()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
   } catch (e) { const message = e?.message || '导出失败'; showToast(message.includes('事件 ') ? message : `${message}（网络 0，事件 client_${crypto.randomUUID().replace(/-/g, '').slice(0, 24)}）`) }
   finally { exportingUsers.value = false }
 }
@@ -443,14 +448,15 @@ async function removeUser(u) {
 }
 
 async function loadMessages() {
+  const request = ++messagesRequest
   loading.value = true
   try {
     const d = await adminApi('/api/admin/messages')
-    messages.value = d.items || []
+    if (active && request === messagesRequest) messages.value = d.items || []
   } catch (e) {
-    showToast(e?.message || '读取失败')
+    if (active && request === messagesRequest) showToast(e?.message || '读取失败')
   } finally {
-    loading.value = false
+    if (active && request === messagesRequest) loading.value = false
   }
 }
 
@@ -529,26 +535,30 @@ async function clearQueue(r) {
 }
 
 async function loadAudits() {
+  const request = ++auditsRequest
   loading.value = true
   try {
     const [a, s] = await Promise.all([adminApi('/api/admin/urge-audits'), adminApi('/api/admin/audit-summary')])
-    audits.value = a.items || []
-    summary.value = s || {}
+    if (active && request === auditsRequest) {
+      audits.value = a.items || []
+      summary.value = s || {}
+    }
   } catch (e) {
-    showToast(e?.message || '读取失败')
+    if (active && request === auditsRequest) showToast(e?.message || '读取失败')
   } finally {
-    loading.value = false
+    if (active && request === auditsRequest) loading.value = false
   }
 }
 
 async function showPhoto(auditId, kind) {
+  const request = ++photoRequest
   photoUrl.value = ''
   photoShow.value = true
   try {
     const d = await adminApi(`/api/admin/urge-audit/${encodeURIComponent(auditId)}/photo/${kind}`)
-    photoUrl.value = d.dataUrl || ''
+    if (active && request === photoRequest && photoShow.value) photoUrl.value = d.dataUrl || ''
   } catch (e) {
-    showToast(e?.message || '照片读取失败')
+    if (active && request === photoRequest) showToast(e?.message || '照片读取失败')
   }
 }
 
@@ -577,7 +587,7 @@ const logKeyword = ref('')
 const logLoading = ref(false)
 
 async function loadLogs() {
-  if (logLoading.value) return
+  const request = ++logsRequest
   logLoading.value = true
   try {
     const qs = new URLSearchParams()
@@ -587,13 +597,15 @@ async function loadLogs() {
     qs.set('days', String(logDays.value || 7))
     qs.set('limit', '200')
     const d = await adminApi('/api/admin/audit-logs?' + qs.toString())
-    logs.value = d.events || []
-    logTotal.value = d.total || 0
-    if (d.types) logTypes.value = d.types
+    if (active && request === logsRequest) {
+      logs.value = d.events || []
+      logTotal.value = d.total || 0
+      if (d.types) logTypes.value = d.types
+    }
   } catch (e) {
-    showToast(e?.message || '日志读取失败')
+    if (active && request === logsRequest) showToast(e?.message || '日志读取失败')
   } finally {
-    logLoading.value = false
+    if (active && request === logsRequest) logLoading.value = false
   }
 }
 
@@ -631,7 +643,7 @@ async function exportLogs() {
     a.href = url
     a.download = `weshirt-audit-${new Date().toISOString().slice(0, 10)}.csv`
     a.click()
-    URL.revokeObjectURL(url)
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
     showToast('已导出')
   } catch (e) {
     showToast(e?.message || '导出失败')
@@ -639,14 +651,14 @@ async function exportLogs() {
 }
 
 watch(() => [props.tab, route.query.q], () => {
-  usersRequest++; machinesRequest++; error.value = ''; selectedUsers.value = []; batchResult.value = null
+  usersRequest++; machinesRequest++; messagesRequest++; auditsRequest++; photoRequest++; logsRequest++; error.value = ''; selectedUsers.value = []; batchResult.value = null
   if (props.tab === 'users') userQ.value = String(route.query.q || '')
   reload()
 }, { immediate: true })
 let machineRefreshTimer
 function refreshVisibleMachines(){if(active && props.tab==='machines' && !document.hidden && !loading.value)loadMachines()}
 onMounted(()=>{machineRefreshTimer=setInterval(refreshVisibleMachines,30000);document.addEventListener('visibilitychange',refreshVisibleMachines);window.addEventListener('online',refreshVisibleMachines)})
-onUnmounted(() => { active = false; usersRequest++; machinesRequest++;clearInterval(machineRefreshTimer);document.removeEventListener('visibilitychange',refreshVisibleMachines);window.removeEventListener('online',refreshVisibleMachines) })
+onUnmounted(() => { active = false; usersRequest++; machinesRequest++; messagesRequest++; auditsRequest++; photoRequest++; logsRequest++; clearInterval(machineRefreshTimer);document.removeEventListener('visibilitychange',refreshVisibleMachines);window.removeEventListener('online',refreshVisibleMachines) })
 </script>
 
 <style scoped>
@@ -766,7 +778,6 @@ onUnmounted(() => { active = false; usersRequest++; machinesRequest++;clearInter
 .st-text { font-size: 12px; font-weight: 400; }
 .st-text.st-idle { color: #22c55e; }
 .st-text.st-occupied { color: #f59e0b; }
-.st-text.st-faulty { color: #ef4444; }
 .st-text.st-faulty { color: #ef4444; }
 .stats-mini { display: flex; gap: 10px; padding: 0 12px 8px; }
 .stats-mini > div {

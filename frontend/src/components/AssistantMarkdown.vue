@@ -4,20 +4,10 @@
 
 <script setup>
 import { computed } from 'vue'
-import { marked } from 'marked'
-import DOMPurify from 'dompurify'
+import { renderAssistantMarkdown } from '../safeMarkdown'
 
 const props = defineProps({ text: { type: String, required: true } })
-const tags = [
-  'p', 'br', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'strong', 'em', 'b', 'i', 'del',
-  'ul', 'ol', 'li', 'blockquote', 'pre', 'code', 'hr', 'a', 'table', 'thead', 'tbody', 'tr', 'th', 'td',
-]
-const safeHtml = computed(() => DOMPurify.sanitize(marked.parse(props.text, { gfm: true, breaks: true }), {
-  ALLOWED_TAGS: tags,
-  ALLOWED_ATTR: ['href', 'title', 'start'],
-  ALLOW_ARIA_ATTR: false,
-  ALLOW_DATA_ATTR: false,
-}))
+const safeHtml = computed(() => renderAssistantMarkdown(props.text))
 </script>
 
 <style scoped>

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createBoardQuery, boardAgeMinutes } from '../frontend/src/boardQueryCore.js'
+import { createBoardQuery, boardAgeMinutes, formatStaleAge } from '../frontend/src/boardQueryCore.js'
 import { filterDormFloors, normalizeDormBuilding } from '../packages/core/buildings.js'
 
 const response = () => ({ board: { floors: [{ code: '1', machines: [{ id: 'm1', name: '桂园1号机' }] }] }, mapping: { D1: 'alias' } })
@@ -125,4 +125,13 @@ test('住宿楼筛选尊重已绑定桂园的别名，避免跨楼重复和错�
   assert.deepEqual(filterDormFloors(board, ''), [])
   assert.deepEqual(filterDormFloors(board, 'meiyuan'), [])
   assert.equal(normalizeDormBuilding('b1'), null)
+})
+
+test('formatStaleAge formats minutes, hours and days cleanly for stale snapshot banners', () => {
+  assert.equal(formatStaleAge(0), '0 分钟')
+  assert.equal(formatStaleAge(45), '45 分钟')
+  assert.equal(formatStaleAge(60), '1 小时')
+  assert.equal(formatStaleAge(966), '16 小时 6 分钟')
+  assert.equal(formatStaleAge(1440), '1 天')
+  assert.equal(formatStaleAge(1560), '1 天 2 小时')
 })
