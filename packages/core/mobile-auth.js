@@ -1,9 +1,12 @@
 // Native sessions deliberately require linearizable, durable compare-and-set.
 // The generic site store and withOperationLock do not provide that guarantee.
-import { timingSafeEqual } from './auth.js'
+import { timingSafeEqual, newUserId } from './auth.js'
 import { createDingTalk } from './dingtalk.js'
+import { findExistingUser } from './account.js'
+import { buildUser, normalizeAvatarUrl } from './profile.js'
 
 export const MOBILE_PACKAGE = 'com.laoke.weshirt'
+export const MOBILE_IOS_BUNDLE_ID = MOBILE_PACKAGE
 export const MOBILE_ACCESS_SECONDS = 900
 export const MOBILE_REFRESH_SECONDS = 30 * 24 * 60 * 60
 const MOBILE_SESSION_MAX_MS = 90 * 24 * 60 * 60 * 1000
@@ -50,20 +53,39 @@ const invalidRefresh = () => fail('invalid_refresh_token', '登录状态已过�
  * Expiry, absent-key creation and each CAS must be atomic across all workers;
  * reads must bypass caches. Exceptions must propagate, never pretend success.
  */
-export function createMobileAuth({ store, env = {}, atomicStore, identityProvider, now = Date.now } = {}) {
+export function createMobileAuth({ store, env = {}, atomicStore, identityProvider, directoryProvider, nickFromDing, ensureUniqueNick, now = Date.now } = {}) {
   const atomicReady = atomicStore?.consistency === 'linearizable' && atomicStore?.durable === true && typeof atomicStore.get === 'function' && typeof atomicStore.compareAndSet === 'function'
-  const configured = env.MOBILE_AUTH_ENABLED === 'true' && typeof env.DINGTALK_MOBILE_CLIENT_ID === 'string' && env.DINGTALK_MOBILE_CLIENT_ID.length > 0 && typeof env.DINGTALK_MOBILE_CLIENT_SECRET === 'string' && env.DINGTALK_MOBILE_CLIENT_SECRET.length >= 16 && validRedirect(env.DINGTALK_MOBILE_REDIRECT_URI)
-  const enabled = configured && atomicReady
+  const iosBundleId = typeof env.MOBILE_IOS_BUNDLE_ID === 'string' && /^[A-Za-z0-9.-]{3,128}$/.test(env.MOBILE_IOS_BUNDLE_ID.trim())
+    ? env.MOBILE_IOS_BUNDLE_ID.trim() : MOBILE_IOS_BUNDLE_ID
+  const androidCredentials = {
+    clientId: env.DINGTALK_MOBILE_CLIENT_ID,
+    clientSecret: env.DINGTALK_MOBILE_CLIENT_SECRET,
+    redirectUri: env.DINGTALK_MOBILE_REDIRECT_URI,
+  }
+  const iosCredentials = {
+    clientId: env.DINGTALK_IOS_CLIENT_ID || env.DINGTALK_MOBILE_CLIENT_ID,
+    clientSecret: env.DINGTALK_IOS_CLIENT_SECRET || env.DINGTALK_MOBILE_CLIENT_SECRET,
+    redirectUri: env.DINGTALK_IOS_REDIRECT_URI || env.DINGTALK_MOBILE_REDIRECT_URI,
+  }
+  const credsValid = creds => typeof creds.clientId === 'string' && creds.clientId.length > 0 && typeof creds.clientSecret === 'string' && creds.clientSecret.length >= 16 && validRedirect(creds.redirectUri)
+  const androidConfigured = env.MOBILE_AUTH_ENABLED === 'true' && credsValid(androidCredentials)
+  const iosConfigured = env.MOBILE_AUTH_ENABLED === 'true' && credsValid(iosCredentials)
+  const enabled = (androidConfigured || iosConfigured) && atomicReady
+  const iosEnabled = iosConfigured && atomicReady
+  const storeIsPostgres = store?.kind === 'postgres' || ['postgres', 'cloudbase-postgres'].includes(env.__STORE_INFO__?.kind)
+  const autoCreateEnabled = storeIsPostgres && atomicReady && env.MOBILE_AUTO_CREATE_ACCOUNT !== 'false'
+  const credentialsForPlatform = platform => platform === 'ios' ? iosCredentials : androidCredentials
+  const resolveDirectory = typeof directoryProvider === 'function' ? () => directoryProvider(env, store) : () => createDingTalk(env)
   const provider = identityProvider || {
-    async exchange(authCode) {
-      // New ddopenauth SDK uses unified OAuth codes. Credentials are for the
-      // separately registered native application, never the website fallback.
-      const dt = createDingTalk({ ...env, DINGTALK_APP_KEY: env.DINGTALK_MOBILE_CLIENT_ID, DINGTALK_APP_SECRET: env.DINGTALK_MOBILE_CLIENT_SECRET })
+    async exchange(authCode, { platform = 'android' } = {}) {
+      // Unified OAuth codes belong to the registered native application, not the website fallback.
+      const creds = credentialsForPlatform(platform)
+      const dt = createDingTalk({ ...env, DINGTALK_APP_KEY: creds.clientId, DINGTALK_APP_SECRET: creds.clientSecret })
       const token = await dt.exchangeUserCode(authCode)
       if (!token.ok) fail(token.err === 'invalid_code' ? 'invalid_auth_code' : 'mobile_identity_unavailable', '钉钉授权未完成，请重新登录', token.err === 'invalid_code' ? 400 : 502)
       const me = await dt.fetchUserMe(token.accessToken)
       if (!me.ok || typeof me.unionId !== 'string' || !me.unionId) fail('mobile_identity_unavailable', '无法确认钉钉身份，请重新登录', 502)
-      return { unionId: me.unionId }
+      return { unionId: me.unionId, nick: me.nick || '', avatarUrl: me.avatarUrl || '', mobile: me.mobile || '' }
     },
   }
   function requireEnabled() { if (!enabled) fail('mobile_auth_not_configured', '原生登录尚未完成配置', 503) }
@@ -87,6 +109,24 @@ export function createMobileAuth({ store, env = {}, atomicStore, identityProvide
     }
     fail('mobile_busy', '请求繁忙，请稍后重试', 503)
   }
+  async function acquireAccountLock(unionId) {
+    const lockKey = 'mobile:account-lock:' + await mobileDigest(unionId)
+    const token = random()
+    const deadline = now() + 3000
+    for (let attempt = 0; attempt < 12 && (attempt === 0 || now() < deadline); attempt++) {
+      const row = await atomicStore.get(lockKey)
+      if (!row && await cas(lockKey, null, { owner: token }, now() + 15000)) {
+        return async () => {
+          const current = await atomicStore.get(lockKey).catch(() => null)
+          if (current?.value?.owner === token) {
+            await cas(lockKey, current, { owner: '' }, now() + 1).catch(() => {})
+          }
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 40 + attempt * 25))
+    }
+    fail('mobile_busy', '账号正在初始化，请稍后重试', 503)
+  }
   async function knownUser(identity) {
     if (!object(identity) || typeof identity.unionId !== 'string' || !identity.unionId || identity.unionId.length > 256) fail('invalid_identity', '无法确认钉钉身份', 502)
     const userId = await store.get('userByUnionId:' + identity.unionId, null)
@@ -94,14 +134,66 @@ export function createMobileAuth({ store, env = {}, atomicStore, identityProvide
     if (user?.id !== userId || user?.dingUnionId !== identity.unionId) user = null
     if (!user) {
       // A directory lookup is an identity proof; phone and display name are not.
-      const directory = createDingTalk(env)
+      const directory = await resolveDirectory()
       const result = await directory.getUserIdByUnionId(identity.unionId)
-      const mapped = result.ok && result.userId ? await store.get('userByDing:' + result.userId, null) : null
-      const candidate = mapped ? await store.get('user:' + mapped, null) : null
-      if (candidate?.id === mapped && result.ok && result.userId && candidate.dingUserId === result.userId && (!candidate.dingUnionId || candidate.dingUnionId === identity.unionId)) user = candidate
+      const dingUserId = result?.ok && typeof result.userId === 'string' ? result.userId : ''
+      if (dingUserId) {
+        const mapped = await store.get('userByDing:' + dingUserId, null)
+        const candidate = mapped ? await store.get('user:' + mapped, null) : null
+        if (candidate?.id === mapped && candidate.dingUserId === dingUserId && (!candidate.dingUnionId || candidate.dingUnionId === identity.unionId)) user = candidate
+      }
+      if (!user && autoCreateEnabled) {
+        if (!dingUserId) fail('account_not_in_org', '此钉钉账号未加入所属组织，无法登录', 403)
+        let mobile = typeof identity.mobile === 'string' ? identity.mobile.trim() : ''
+        if (!mobile && typeof directory.getUserProfile === 'function') {
+          try {
+            const prof = await directory.getUserProfile(dingUserId)
+            if (prof?.ok && prof.mobile) mobile = String(prof.mobile).trim()
+          } catch { /* Mobile lookup is optional when directory permission is absent. */ }
+        }
+        const release = await acquireAccountLock(identity.unionId)
+        try {
+          const found = await findExistingUser(store, { dingUserId, unionId: identity.unionId, mobile })
+          if (found.user?.id) {
+            const fresh = await store.get('user:' + found.user.id, null)
+            user = fresh || found.user
+            if (!user.dingUnionId || !user.dingUserId) {
+              user = { ...user, dingUserId: user.dingUserId || dingUserId, dingUnionId: user.dingUnionId || identity.unionId }
+              await Promise.all([
+                store.put('user:' + user.id, user),
+                store.put('userByDing:' + dingUserId, user.id),
+                store.put('userByUnionId:' + identity.unionId, user.id),
+              ])
+            }
+          } else {
+            const created = buildUser(newUserId())
+            created.dingUserId = dingUserId
+            created.dingUnionId = identity.unionId
+            if (identity.nick) created.dingNick = String(identity.nick).slice(0, 32)
+            if (mobile) created.mobile = mobile.slice(0, 20)
+            const autoNick = identity.nick && typeof nickFromDing === 'function' ? nickFromDing(identity.nick) : ''
+            if (autoNick) {
+              created.nick = typeof ensureUniqueNick === 'function' ? await ensureUniqueNick(store, autoNick) : autoNick
+              created.nickAuto = true
+            }
+            const avatar = normalizeAvatarUrl(identity.avatarUrl)
+            if (avatar) {
+              created.avatarUrl = avatar
+              created.avatarAuto = true
+            }
+            await Promise.all([
+              store.put('user:' + created.id, created),
+              store.put('userByDing:' + dingUserId, created.id),
+              store.put('userByUnionId:' + identity.unionId, created.id),
+            ])
+            user = created
+          }
+        } finally {
+          await release()
+        }
+      }
     }
-    // Creating/merging web identities over eventual KV cannot be made atomic by
-    // a native-session adapter. Require an existing verified account for now.
+    // Eventual KV deployments require an existing verified account.
     if (!user?.id) fail('account_link_required', '此钉钉账号尚未关联本站账号，请联系管理员', 409)
     if (user.disabled || user.blocked) fail('account_disabled', '当前账号不可用', 403)
     return user
@@ -131,7 +223,7 @@ export function createMobileAuth({ store, env = {}, atomicStore, identityProvide
       // session on the same phone. New registrations carry the verified owner.
       if (row?.value.userId === session.userId && row.value.sessionId && row.value.sessionId !== session.sessionId) return
       if (!row || row.value.userId !== session.userId) break
-      if (await cas(key, row, { ...row.value, userId: null, notificationsEnabled: false, token: null, provider: null, updatedAt: new Date(now()).toISOString() }, now() + 90 * 86400000)) break
+      if (await cas(key, row, { ...row.value, userId: null, notificationsEnabled: false, token: null, provider: null, pushEnvironment: null, liveActivityPushToStartToken: null, updatedAt: new Date(now()).toISOString() }, now() + 90 * 86400000)) break
       if (attempt === 2) fail('mobile_busy', '设备通知解绑未完成，请重试退出', 503)
     }
     const indexKey = 'mobile:installation-index:' + session.userId
@@ -148,16 +240,51 @@ export function createMobileAuth({ store, env = {}, atomicStore, identityProvide
   return {
     enabled, atomicReady,
     config() { return { enabled, provider: 'dingtalk-native', authCodeType: 'dingtalk-ddopenauth', reason: enabled ? null : 'mobile_auth_not_configured', accessTokenTtlSeconds: MOBILE_ACCESS_SECONDS, refreshTokenTtlSeconds: MOBILE_REFRESH_SECONDS } },
+    iosConfig() { return { bundleId: iosBundleId, authEnabled: iosEnabled } },
     async challenge(body) {
       requireEnabled()
-      if (!object(body) || !idOK(body.installationId) || !idOK(body.state) || body.platform !== 'android' || body.packageName !== MOBILE_PACKAGE || !/^[A-Za-z0-9_-]{43}$/.test(body.codeChallenge || '') || Object.keys(body).some(key => !['installationId', 'state', 'platform', 'packageName', 'codeChallenge'].includes(key))) fail('bad_param', '登录请求无效')
+      if (!object(body) || !idOK(body.installationId) || !idOK(body.state) || !/^[A-Za-z0-9_-]{43}$/.test(body.codeChallenge || '') ||
+        Object.keys(body).some(key => !['installationId', 'state', 'platform', 'packageName', 'bundleId', 'codeChallenge'].includes(key))) {
+        fail('bad_param', '登录请求无效')
+      }
+      const platform = body.platform
+      if (platform === 'android') {
+        if (!androidConfigured || body.packageName !== MOBILE_PACKAGE || Object.hasOwn(body, 'bundleId')) fail('bad_param', '登录请求无效')
+      } else if (platform === 'ios') {
+        if (!iosConfigured) fail('mobile_auth_not_configured', 'iOS 原生登录尚未完成配置', 503)
+        const bundle = body.bundleId ?? body.packageName
+        if (bundle !== iosBundleId || (body.bundleId && body.packageName && body.bundleId !== body.packageName)) fail('bad_param', '登录请求无效')
+      } else {
+        fail('bad_param', '登录请求无效')
+      }
       await authStage('challenge_limit_global', () => limit('challenge-global', 120))
       await authStage('challenge_limit_installation', async () => limit('challenge-' + await mobileDigest(body.installationId), 5))
       const challengeId = random(), expiresAt = now() + CHALLENGE_SECONDS * 1000
+      const persisted = {
+        installationId: body.installationId,
+        state: body.state,
+        platform,
+        codeChallenge: body.codeChallenge,
+        ...(platform === 'ios' ? { bundleId: iosBundleId } : { packageName: MOBILE_PACKAGE }),
+        expiresAt,
+        consumed: false,
+      }
       await authStage('challenge_save', async () => {
-        if (!await cas('mobile:challenge:' + challengeId, null, { ...body, expiresAt, consumed: false }, expiresAt)) fail('mobile_busy', '请求繁忙，请重试', 503)
+        if (!await cas('mobile:challenge:' + challengeId, null, persisted, expiresAt)) fail('mobile_busy', '请求繁忙，请重试', 503)
       })
-      return { challengeId, state: body.state, expiresIn: CHALLENGE_SECONDS, provider: { clientId: env.DINGTALK_MOBILE_CLIENT_ID, scope: 'openid', packageName: MOBILE_PACKAGE, redirectUri: env.DINGTALK_MOBILE_REDIRECT_URI } }
+      const creds = credentialsForPlatform(platform)
+      return {
+        challengeId,
+        state: body.state,
+        expiresIn: CHALLENGE_SECONDS,
+        provider: {
+          clientId: creds.clientId,
+          scope: 'openid',
+          packageName: platform === 'android' ? MOBILE_PACKAGE : iosBundleId,
+          ...(platform === 'ios' ? { bundleId: iosBundleId } : {}),
+          redirectUri: creds.redirectUri,
+        },
+      }
     },
     async exchange(body) {
       requireEnabled()
@@ -168,7 +295,7 @@ export function createMobileAuth({ store, env = {}, atomicStore, identityProvide
       await authStage('exchange_challenge_consume', async () => {
         if (!await cas(key, row, { ...challenge, consumed: true }, challenge.expiresAt)) fail('invalid_challenge', '登录验证已使用，请重新登录', 409)
       })
-      const identity = await authStage('exchange_identity', () => provider.exchange(body.authCode)), user = await authStage('exchange_account', () => knownUser(identity))
+      const identity = await authStage('exchange_identity', () => provider.exchange(body.authCode, { platform: challenge.platform || 'android' })), user = await authStage('exchange_account', () => knownUser(identity))
       const sessionId = random(), access = random(), refresh = random(), at = now(), expiresAt = at + MOBILE_REFRESH_MS
       const session = { sessionId, userId: user.id, installationId: challenge.installationId, accessHash: await mobileDigest(access), accessExpiresAt: at + MOBILE_ACCESS_SECONDS * 1000, refreshHash: await mobileDigest(refresh), refreshExpiresAt: expiresAt, hardExpiresAt: at + MOBILE_SESSION_MAX_MS, revoked: false }
       await authStage('exchange_session_save', async () => {

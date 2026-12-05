@@ -40,8 +40,32 @@ function safeReply(method, status, code, extra = {}) {
 const isRead = method => method === 'GET' || method === 'HEAD'
 const isApi = pathname => pathname === '/api' || pathname.startsWith('/api/')
 const otaManifest = '/updates/android/latest.json'
+const iosManifest = '/updates/ios/latest.json'
 const otaApk = /^\/updates\/android\/[A-Za-z0-9][A-Za-z0-9._-]*\.apk$/
 const hashedAsset = /^\/assets\/[^/]+-[A-Za-z0-9_-]{6,}\.[a-zA-Z0-9]+$/
+
+function appleAppSiteAssociation(env) {
+  const teamId = typeof env.APNS_TEAM_ID === 'string' ? env.APNS_TEAM_ID.trim() : ''
+  const bundleId = typeof env.APNS_BUNDLE_ID === 'string' && env.APNS_BUNDLE_ID.trim() ? env.APNS_BUNDLE_ID.trim() : 'com.laoke.weshirt'
+  if (!/^[A-Z0-9]{10}$/.test(teamId) || !/^[A-Za-z0-9.-]{3,128}$/.test(bundleId)) return null
+  return JSON.stringify({
+    applinks: {
+      details: [
+        {
+          appIDs: [`${teamId}.${bundleId}`],
+          components: [
+            { '/': '/auth/ios-callback*', comment: '钉钉 iOS 统一授权 Universal Link 回调' },
+            { '/': '/invite/*', comment: '好友二维码与看板分享链接' },
+            { '/': '/', '#': '/social*', comment: '兼容现有 Web 与 Android 好友邀请哈希链接' },
+            { '/': '/', '#': '/assistant*', comment: '承接旧技能分享链接并提示已停用' },
+          ],
+        },
+      ],
+    },
+  })
+}
+
+const iosCallbackFallbackHtml = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WeShirt iOS 登录回调</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:420px;margin:48px auto;padding:0 20px;color:#1c1c1e;line-height:1.6}h1{font-size:20px;margin-bottom:12px}p{color:#555;font-size:15px}</style></head><body><h1>请返回 WeShirt 完成登录</h1><p>此链接用于已安装 WeShirt 的 iPhone 自动唤起应用。若停留在浏览器中，请切换回 WeShirt 重新发起钉钉登录。</p></body></html>'
 
 function staticApp(staticRoot) {
   const app = new Hono()
@@ -50,7 +74,7 @@ function staticApp(staticRoot) {
     if (c.res.status >= 400) return
     const path = c.req.path
     const revalidate = path === '/' || path === '/index.html' || path === '/sw.js' || path === '/manifest.json'
-    c.header('Cache-Control', path === otaManifest ? 'no-store'
+    c.header('Cache-Control', path === otaManifest || path === iosManifest ? 'no-store'
       : revalidate ? 'no-cache'
         : otaApk.test(path) ? 'public, max-age=86400, immutable'
           : hashedAsset.test(path) ? 'public, max-age=31536000, immutable' : 'public, max-age=3600')
@@ -165,6 +189,30 @@ export function createCloudBaseRun({
     if (pathname === '/__staging/sse') {
       if (!staging || search) return safeReply(method, 404, 'not_found')
       return method === 'GET' ? smokeStream(request.signal, nextSmokeChunk) : safeReply(method, 405, 'method_not_allowed')
+    }
+    if (pathname === '/.well-known/apple-app-site-association') {
+      if (!isRead(method)) return safeReply(method, 405, 'method_not_allowed')
+      const body = appleAppSiteAssociation(env)
+      if (!body) return safeReply(method, 404, 'not_found')
+      return new Response(method === 'HEAD' ? null : body, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'public, max-age=3600',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      })
+    }
+    if (pathname === '/auth/ios-callback' || pathname.startsWith('/auth/ios-callback/')) {
+      if (!isRead(method)) return safeReply(method, 405, 'method_not_allowed')
+      return new Response(method === 'HEAD' ? null : iosCallbackFallbackHtml, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      })
     }
 
     const headers = new Headers()

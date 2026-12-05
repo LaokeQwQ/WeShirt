@@ -237,3 +237,24 @@ test('a previous idle edge is not applied to a new drum clean after subsequent i
   assert.equal(task.completionConfirmed, false)
   assert.equal(task.leftMin, 3)
 })
+
+test('widget-snapshot exposes serverNow and full machine-time fields matching /api/tasks while preserving legacy keys', async t => {
+  const { store, get } = await fixture(t)
+  await store.put('machineTimeCalibration:b1', { machines: { m: { offsetMinutes: 2 } } })
+  const entry = await store.get('machines:b1')
+  Object.assign(entry.board.floors[0].machines[0], { displayName: '桂园 1 号洗衣机' })
+  await store.put('machines:b1', entry)
+
+  const apiTasks = (await get('/api/tasks')).tasks
+  const data = await get('/api/mobile/widget-snapshot')
+  assert.equal(typeof data.serverNow, 'string')
+  assert.equal(data.generatedAt, data.serverNow)
+  assert.equal(data.tasks.length, 1)
+  assert.equal(data.tasks[0].machineName, '桂园 1 号洗衣机')
+  assert.equal(data.tasks[0].startAt, iso(T - M))
+  assert.equal(data.tasks[0].finishAt, apiTasks[0].endAt)
+  assert.equal(data.tasks[0].completionConfirmed, false)
+  assert.equal(data.tasks[0].timingSource, data.tasks[0].timeSource)
+  assert.equal(data.tasks[0].timeOffsetMinutes, 2)
+  assert.equal(data.tasks[0].takeState, 'waiting')
+})

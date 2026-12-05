@@ -2,7 +2,7 @@ import { retainedTasks } from '../packages/core/task-retention.js'
 import { withTaskMutation } from './task-mutation-lock.js'
 import { logEvent } from '../packages/core/auditlog.js'
 
-export function pruneUserTasks(store, buildingId, userId, now = Date.now()) {
+export function pruneUserTasks(store, buildingId, userId, now = Date.now(), { onRemoved } = {}) {
   return withTaskMutation(store, buildingId, async () => {
     const key = 'tasks:' + userId
     const original = await store.get(key, [])
@@ -25,6 +25,9 @@ export function pruneUserTasks(store, buildingId, userId, now = Date.now()) {
     if (changed) await store.put(occupancyKey, next)
     await store.put(key, kept)
     await logEvent(store, { type: 'task', action: '自动清除过期洗衣记录', actorId: userId, detail: { removed: list.length - kept.length, retentionHours: 336 } }).catch(() => {})
+    if (typeof onRemoved === 'function' && removedIds.size) {
+      await Promise.resolve(onRemoved([...removedIds])).catch(() => {})
+    }
     return kept
   })
 }

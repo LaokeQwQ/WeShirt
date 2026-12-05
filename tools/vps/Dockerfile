@@ -7,6 +7,7 @@ COPY frontend/ frontend/
 COPY public/ public/
 COPY packages/ packages/
 COPY cloudbase/downloads/ cloudbase/downloads/
+COPY cloudbase/updates/ cloudbase/updates/
 COPY tools/vps/build-static.mjs tools/vps/build-static.mjs
 RUN npm run build:vps
 
