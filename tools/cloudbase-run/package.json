@@ -5,5 +5,9 @@
   "type": "commonjs",
   "engines": { "node": "^22.18.0 || >=24.11.0" },
   "scripts": { "start": "node index.cjs" },
-  "dependencies": { "@cloudbase/node-sdk": "3.18.7" }
+  "dependencies": { "@cloudbase/node-sdk": "3.18.7" },
+  "overrides": {
+    "@cloudbase/database": "^1.5.1",
+    "axios": "^1.22.0"
+  }
 }
