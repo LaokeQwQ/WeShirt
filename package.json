@@ -31,8 +31,8 @@
     "marked": "^18.4.1",
     "pg": "^8.23.1",
     "pinia": "^4.1.0",
-    "qrcode": "^1.5.4",
     "three": "^0.187.0",
+    "uqr": "^0.1.3",
     "vant": "^4.10.2",
     "vue": "^3.5.47",
     "vue-router": "^5.7.1",
@@ -44,5 +44,20 @@
     "concurrently": "^10.1.0",
     "esbuild": "^0.28.2",
     "vite": "^8.4.2"
+  },
+  "overrides": {
+    "ansi-styles": "^7.0.0",
+    "ast-kit": "^3.0.1",
+    "birpc": "^4.2.0",
+    "hookable": "^6.1.2",
+    "local-pkg": "^2.0.0",
+    "magic-string-ast": "^2.1.1",
+    "nanoid": "^6.0.2",
+    "pgpass": "^1.0.6",
+    "pkg-types": "^2.4.0",
+    "rolldown": "^1.5.0",
+    "string-width": "^9.0.0",
+    "wrap-ansi": "^10.0.2",
+    "yargs": "^18.2.1"
   }
 }
