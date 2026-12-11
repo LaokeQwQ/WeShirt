@@ -3,6 +3,7 @@ const download = document.querySelector('#download')
 const iosVersion = document.querySelector('#ios-version')
 const iosDownload = document.querySelector('#ios-download')
 const iosHint = document.querySelector('#ios-hint')
+const iosGuide = document.querySelector('#ios-guide')
 const scriptDataset = document.currentScript?.dataset
 const releaseBase = scriptDataset?.releaseBase === '/updates/android/' ? '/updates/android/' : './'
 const iosReleaseBase = scriptDataset?.iosReleaseBase === '/updates/ios/' ? '/updates/ios/' : '../updates/ios/'
@@ -59,12 +60,32 @@ async function loadIosRelease() {
       iosDownload.removeAttribute('download')
       iosDownload.target = '_blank'
       iosDownload.rel = 'noopener noreferrer'
-      iosDownload.textContent = '通过 TestFlight 安装'
-      iosVersion.textContent = (versionText ? 'v' + versionText + ' · ' : '') + 'iOS ' + minOs + '+'
+      iosDownload.textContent = '通过 TestFlight 下载'
+      iosVersion.textContent = (versionText ? 'v' + versionText + ' · ' : '') + 'TestFlight · iOS ' + minOs + '+'
       iosDownload.hidden = false
       if (iosHint) {
-        iosHint.textContent = '请先在 App Store 安装苹果官方 TestFlight，再点上方按钮加入公测。'
+        iosHint.textContent = '点击上方按钮跳转至苹果官方 TestFlight 加入公测并安装。'
         iosHint.hidden = false
+      }
+      if (iosGuide) {
+        iosGuide.textContent = ''
+        const step1 = document.createElement('li')
+        step1.append('先在 iPhone 上前往 App Store 安装苹果官方 ')
+        const tfAppLink = document.createElement('a')
+        tfAppLink.href = 'https://apps.apple.com/app/testflight/id899247664'
+        tfAppLink.target = '_blank'
+        tfAppLink.rel = 'noopener noreferrer'
+        tfAppLink.textContent = 'TestFlight'
+        step1.append(tfAppLink, '。')
+
+        const step2 = document.createElement('li')
+        step2.textContent = '点击上方「通过 TestFlight 下载」按钮跳转至 TestFlight（微信内请先点右上角在浏览器中打开）。'
+
+        const step3 = document.createElement('li')
+        step3.textContent = '在 TestFlight 中点击「接受」并「安装」即可使用 WeShirt。'
+
+        iosGuide.append(step1, step2, step3)
+        iosGuide.hidden = false
       }
       return
     }

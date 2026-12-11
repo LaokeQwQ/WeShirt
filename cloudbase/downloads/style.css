@@ -27,6 +27,11 @@ h2 svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-wid
 .hint[hidden] { display: none; }
 .hint a { color: var(--blue); text-decoration: none; font-weight: 500; }
 .hint a:hover { text-decoration: underline; }
+.guide { margin: 12px 0 0; padding: 12px 0 0 18px; border-top: 1px solid var(--line); font-size: .8125rem; line-height: 1.6; color: var(--muted); }
+.guide[hidden] { display: none; }
+.guide li + li { margin-top: 4px; }
+.guide a { color: var(--blue); text-decoration: none; font-weight: 500; }
+.guide a:hover { text-decoration: underline; }
 .demo { margin-top: 36px; }
 .demo-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
 .demo-heading span { font-size: .875rem; color: var(--muted); }
