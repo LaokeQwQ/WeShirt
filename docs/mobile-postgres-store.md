@@ -1,6 +1,6 @@
 # 移动会话的 PostgreSQL 原子存储
 
-PostgreSQL 环境使用 `@cloudbase/node-sdk` 3.18.7 的 `app.rdb().rpc()`。云函数仍是 `weshirt-mobile-store`，入口为 `index.main`，运行时使用 Node.js 22。EdgeOne 继续通过带服务端 Bearer 凭据的 HTTPS 桥接访问，移动端不持有数据库凭据。
+PostgreSQL 环境使用 `@cloudbase/node-sdk` 4.2.2 的 `app.rdb().rpc()`。云函数仍是 `weshirt-mobile-store`，入口为 `index.main`，运行时使用 Node.js 22。EdgeOne 继续通过带服务端 Bearer 凭据的 HTTPS 桥接访问，移动端不持有数据库凭据。
 
 ## 数据与事务
 

@@ -16,12 +16,12 @@ export function createFunctionRdb(app, { now = () => performance.now() } = {}) {
       const started = now()
       inFlight = Promise.resolve().then(async () => {
         const result = await requestCredential()
-        const token = result?.access_token
+        const token = typeof result === 'string' ? result : result?.access_token
         if (typeof token !== 'string' || !/^[\x21-\x7e]{1,16384}$/.test(token)) {
           throw new Error('cloudbase_database_credential_unavailable')
         }
         const credential = Object.freeze({ access_token: token })
-        const ttl = result.expires_in
+        const ttl = result && typeof result === 'object' ? result.expires_in : undefined
         if (Number.isFinite(ttl)) {
           const validMs = ttl * 1000
           if (validMs <= now() - started) throw new Error('cloudbase_database_credential_unavailable')
@@ -34,8 +34,14 @@ export function createFunctionRdb(app, { now = () => performance.now() } = {}) {
     }
     return inFlight
   }
-  // SDK 3.18.7 obtains credentials through app.auth() for each rdb query.
-  // The function owns this app instance and uses it solely for PostgreSQL.
+  // SDK 3.x obtains credentials through app.auth().getClientCredential(), while
+  // SDK 4.x (@cloudbase/js-sdk) obtains the raw access_token string through
+  // app.request.reqClass.getClientCredential(). Route both through this cache.
   app.auth = () => auth
+  for (const transport of new Set([app.request?.reqClass, app.requestClient])) {
+    if (transport && typeof transport.getClientCredential === 'function') {
+      transport.getClientCredential = async () => (await auth.getClientCredential()).access_token
+    }
+  }
   return app.rdb()
 }

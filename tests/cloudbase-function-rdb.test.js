@@ -103,3 +103,46 @@ test('invalid credentials fail closed and a failed write only reaches the SDK on
   assert.equal(f.operations.length, 1)
   assert.equal(f.exchanges(), 2)
 })
+
+test('SDK v4 transport reuses cached access_token strings across concurrent and sequential rdb RPCs', async () => {
+  let issuedAt = 100_000
+  let exchanges = 0
+  let uncachedTransportCalls = 0
+  const operations = []
+  const reqClass = {
+    async getClientCredential() {
+      uncachedTransportCalls++
+      return 'uncached-token'
+    },
+  }
+  const app = {
+    request: { reqClass },
+    auth() {
+      return {
+        getClientCredential() {
+          return { access_token: 'v4-fixture-' + (++exchanges), expires_in: 3600 }
+        },
+      }
+    },
+    rdb() {
+      return {
+        async rpc(name, args) {
+          const token = await app.request.reqClass.getClientCredential({ origin: 'https://fixture.api.tcloudbasegateway.com' })
+          operations.push({ name, args, token })
+          return { data: true }
+        },
+      }
+    },
+  }
+  const database = createFunctionRdb(app, { now: () => issuedAt })
+  await Promise.all(Array.from({ length: 8 }, () => database.rpc('weshirt_site_store_get', { p_key: 'meta:site' })))
+  await database.rpc('weshirt_site_store_get', { p_key: 'meta:site' })
+  assert.equal(uncachedTransportCalls, 0)
+  assert.equal(exchanges, 1)
+  assert.equal(operations.length, 9)
+  assert.equal(operations.every(op => op.token === 'v4-fixture-1'), true)
+  issuedAt += 600_000
+  await database.rpc('weshirt_site_store_get', { p_key: 'meta:site' })
+  assert.equal(exchanges, 2)
+  assert.equal(operations.at(-1).token, 'v4-fixture-2')
+})

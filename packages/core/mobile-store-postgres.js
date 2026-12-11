@@ -4,7 +4,7 @@ import { assertMobileAtomicKey } from './mobile-store.js'
 const unavailable = () => new Error('mobile_store_unavailable')
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 
-/** CloudBase Node SDK 3.18.7 app.rdb(); each RPC is one PostgreSQL transaction. */
+/** CloudBase Node SDK 4.2.2 app.rdb(); each RPC is one PostgreSQL transaction. */
 export function createCloudBasePostgresAtomicStore(rdb, { now = Date.now } = {}) {
   if (typeof rdb?.rpc !== 'function' || typeof now !== 'function') throw unavailable()
   async function rpc(name, args) {

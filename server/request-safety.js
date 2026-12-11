@@ -1,3 +1,4 @@
+import { matchedRoutes } from 'hono/route'
 import { json } from '../packages/core/util.js'
 import { logEvent } from '../packages/core/auditlog.js'
 import { getUserIdentity } from '../packages/core/identity.js'
@@ -17,7 +18,7 @@ const digest = async (value) => [...new Uint8Array(await crypto.subtle.digest('S
 
 export function requestRoute(c) {
   // Matched patterns contain parameter names, never values from a URL or body.
-  const routes = c.req.matchedRoutes || []
+  const routes = matchedRoutes(c) || []
   const path = routes.map((route) => route.path).filter((value) => typeof value === 'string' && value.startsWith('/api/') && !value.includes('*')).at(-1)
   return path && /^\/[A-Za-z0-9_/:.{}?()-]+$/.test(path) ? path.slice(0, 120) : '/api/:unmatched'
 }
