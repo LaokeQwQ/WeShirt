@@ -12,7 +12,10 @@ await Promise.all([
   mkdir(iosUpdatesDir, { recursive: true }),
 ])
 await Promise.all([
-  writeFile(new URL('index.html', output), html.replace(marker, marker + ' data-release-base="/updates/android/"')),
+  writeFile(
+    new URL('index.html', output),
+    html.replace(marker, marker + ' data-release-base="/updates/android/" data-ios-release-base="/updates/ios/"'),
+  ),
   ...['style.css', 'icon.svg', 'release.js', 'demo.js', 'demo-cover.webp'].map(file => copyFile(new URL(file, drafts), new URL(file, output))),
   copyFile(iosUpdatesSrc, new URL('latest.json', iosUpdatesDir)),
 ])

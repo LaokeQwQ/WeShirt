@@ -2,7 +2,9 @@
   "outputDirectory": "dist",
   "caches": [
     { "source": "/updates/android/latest.json", "cacheTtl": 0 },
-    { "source": "/updates/android/*.apk", "cacheTtl": 86400 }
+    { "source": "/updates/android/*.apk", "cacheTtl": 86400 },
+    { "source": "/updates/ios/latest.json", "cacheTtl": 0 },
+    { "source": "/updates/ios/*.ipa", "cacheTtl": 86400 }
   ],
   "headers": [
     {
@@ -16,6 +18,21 @@
       "source": "/updates/android/*.apk",
       "headers": [
         { "key": "Content-Type", "value": "application/vnd.android.package-archive" },
+        { "key": "Cache-Control", "value": "public, max-age=86400, immutable" }
+      ]
+    },
+    {
+      "source": "/updates/ios/latest.json",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-store" },
+        { "key": "X-Content-Type-Options", "value": "nosniff" }
+      ]
+    },
+    {
+      "source": "/updates/ios/*.ipa",
+      "headers": [
+        { "key": "Content-Type", "value": "application/octet-stream" },
+        { "key": "Content-Disposition", "value": "attachment" },
         { "key": "Cache-Control", "value": "public, max-age=86400, immutable" }
       ]
     },

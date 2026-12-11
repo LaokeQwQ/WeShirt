@@ -42,6 +42,7 @@ const isApi = pathname => pathname === '/api' || pathname.startsWith('/api/')
 const otaManifest = '/updates/android/latest.json'
 const iosManifest = '/updates/ios/latest.json'
 const otaApk = /^\/updates\/android\/[A-Za-z0-9][A-Za-z0-9._-]*\.apk$/
+const otaIpa = /^\/updates\/ios\/[A-Za-z0-9][A-Za-z0-9._-]*\.ipa$/
 const hashedAsset = /^\/assets\/[^/]+-[A-Za-z0-9_-]{6,}\.[a-zA-Z0-9]+$/
 
 function appleAppSiteAssociation(env) {
@@ -67,6 +68,26 @@ function appleAppSiteAssociation(env) {
 
 const iosCallbackFallbackHtml = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WeShirt iOS 登录回调</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:420px;margin:48px auto;padding:0 20px;color:#1c1c1e;line-height:1.6}h1{font-size:20px;margin-bottom:12px}p{color:#555;font-size:15px}</style></head><body><h1>请返回 WeShirt 完成登录</h1><p>此链接用于已安装 WeShirt 的 iPhone 自动唤起应用。若停留在浏览器中，请切换回 WeShirt 重新发起钉钉登录。</p></body></html>'
 
+function iosCallbackRedirectUrl(searchParams) {
+  const state = searchParams.get('state') || ''
+  if (!/^[A-Za-z0-9_-]{16,80}$/.test(state)) return null
+  const authCode = searchParams.get('authCode') || searchParams.get('code') || ''
+  if (authCode) {
+    if (authCode.length > 2048 || /[\u0000-\u0020\u007f]/.test(authCode)) return null
+    return `weshirt://auth/callback?authCode=${encodeURIComponent(authCode)}&state=${encodeURIComponent(state)}`
+  }
+  const error = searchParams.get('error') || ''
+  if (error && /^[A-Za-z0-9_.-]{1,64}$/.test(error)) {
+    return `weshirt://auth/callback?error=${encodeURIComponent(error)}&state=${encodeURIComponent(state)}`
+  }
+  return null
+}
+
+function iosCallbackRedirectHtml(target) {
+  const safeHref = target.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>正在返回 WeShirt</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:420px;margin:48px auto;padding:0 20px;color:#1c1c1e;line-height:1.6}a{display:inline-block;margin-top:16px;padding:10px 18px;border-radius:10px;background:#164fc4;color:#fff;text-decoration:none;font-weight:600}</style></head><body><h1>正在返回 WeShirt 完成登录</h1><p>如果没有自动跳转，请点击下方按钮返回应用。</p><a href="${safeHref}">返回 WeShirt</a></body></html>`
+}
+
 function staticApp(staticRoot) {
   const app = new Hono()
   app.use('*', async (c, next) => {
@@ -76,9 +97,13 @@ function staticApp(staticRoot) {
     const revalidate = path === '/' || path === '/index.html' || path === '/sw.js' || path === '/manifest.json' || path.startsWith('/download/')
     c.header('Cache-Control', path === otaManifest || path === iosManifest ? 'no-store'
       : revalidate ? 'no-cache'
-        : otaApk.test(path) ? 'public, max-age=86400, immutable'
+        : otaApk.test(path) || otaIpa.test(path) ? 'public, max-age=86400, immutable'
           : hashedAsset.test(path) ? 'public, max-age=31536000, immutable' : 'public, max-age=3600')
     if (otaApk.test(path)) c.header('Content-Type', 'application/vnd.android.package-archive')
+    if (otaIpa.test(path)) {
+      c.header('Content-Type', 'application/octet-stream')
+      c.header('Content-Disposition', 'attachment')
+    }
     c.header('X-Content-Type-Options', 'nosniff')
   })
   app.use('*', serveStatic({ root: staticRoot }))
@@ -205,6 +230,19 @@ export function createCloudBaseRun({
     }
     if (pathname === '/auth/ios-callback' || pathname.startsWith('/auth/ios-callback/')) {
       if (!isRead(method)) return safeReply(method, 405, 'method_not_allowed')
+      const redirectTarget = iosCallbackRedirectUrl(incoming.searchParams)
+      if (redirectTarget) {
+        return new Response(method === 'HEAD' ? null : iosCallbackRedirectHtml(redirectTarget), {
+          status: 302,
+          headers: {
+            Location: redirectTarget,
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'Referrer-Policy': 'no-referrer',
+            'X-Content-Type-Options': 'nosniff',
+          },
+        })
+      }
       return new Response(method === 'HEAD' ? null : iosCallbackFallbackHtml, {
         status: 200,
         headers: {
