@@ -358,13 +358,32 @@ test('serves apple-app-site-association as HTTP 200 JSON without redirects when 
   assert.match(fallback.headers.get('content-type') || '', /^text\/html/i)
   assert.equal(fallback.headers.get('cache-control'), 'no-store')
   assert.match(await fallback.text(), /WeShirt/)
+
+  const validState = 'state_token_1234567890abcd'
+  const redirected = await configured.request(`/auth/ios-callback?authCode=code_xyz&state=${validState}`)
+  assert.equal(redirected.status, 302)
+  assert.equal(redirected.headers.get('location'), `weshirt://auth/callback?authCode=code_xyz&state=${validState}`)
+  assert.equal(redirected.headers.get('cache-control'), 'no-store')
+  assert.equal(redirected.headers.get('referrer-policy'), 'no-referrer')
+
+  const errorRedirect = await configured.request(`/auth/ios-callback?error=access_denied&state=${validState}`)
+  assert.equal(errorRedirect.status, 302)
+  assert.equal(errorRedirect.headers.get('location'), `weshirt://auth/callback?error=access_denied&state=${validState}`)
 })
 
-test('serves /updates/ios/latest.json with Cache-Control: no-store', async t => {
+test('serves /updates/ios/latest.json with Cache-Control: no-store and .ipa with immutable attachment headers', async t => {
   const fx = await fixture(t)
   await mkdir(join(fx.staticRoot, 'updates', 'ios'), { recursive: true })
   await writeFile(join(fx.staticRoot, 'updates', 'ios', 'latest.json'), '{"version":"0.1.0","build":1}')
+  await writeFile(join(fx.staticRoot, 'updates', 'ios', 'WeShirt-iOS-v0.1.0-build1-unsigned.ipa'), 'fixture-ipa')
   const res = await fx.request('/updates/ios/latest.json')
   assert.equal(res.status, 200)
   assert.equal(res.headers.get('cache-control'), 'no-store')
+
+  const ipa = await fx.request('/updates/ios/WeShirt-iOS-v0.1.0-build1-unsigned.ipa', { headers: { range: 'bytes=0-6' } })
+  assert.equal(ipa.status, 206)
+  assert.equal(ipa.headers.get('content-type'), 'application/octet-stream')
+  assert.equal(ipa.headers.get('content-disposition'), 'attachment')
+  assert.equal(ipa.headers.get('cache-control'), 'public, max-age=86400, immutable')
+  assert.equal(await ipa.text(), 'fixture')
 })

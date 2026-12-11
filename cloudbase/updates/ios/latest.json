@@ -2,7 +2,12 @@
   "version": "0.1.0",
   "build": 1,
   "minOs": "18.0",
-  "testflightUrl": "",
-  "notes": "WeShirt iOS 首个 TestFlight 内测版准备中。",
-  "publishedAt": ""
+  "fileName": "WeShirt-iOS-v0.1.0-build1-unsigned.ipa",
+  "size": 4206618,
+  "sha256": "29198626d7b68372e6e25c5fbccc2154acf5b2a4df769adb6042642a26738eb6",
+  "signed": false,
+  "testflightUrl": "https://testflight.apple.com/join/qgVDSSwz",
+  "githubReleaseUrl": "https://github.com/LaokeQwQ/WeShirt-For-iOS/releases/tag/v0.1.0",
+  "notes": "WeShirt iOS 0.1.0 (1) 已上架 TestFlight，支持 iOS 18+ 原生 Metal 3D、小组件、灵动岛、APNs 推送与系统页钉钉登录。",
+  "publishedAt": "2026-12-11T23:55:41+08:00"
 }
