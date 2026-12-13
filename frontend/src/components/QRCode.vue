@@ -3,20 +3,21 @@
 </template>
 <script setup>
 import { ref, watch, onMounted, onUnmounted } from 'vue'
+import { renderQrToCanvas } from '../qrCanvas.js'
 const props = defineProps({ value: { type: String, default: '' }, size: { type: Number, default: 220 } })
 const canvas = ref(null)
 const error = ref(false)
 let drawGeneration = 0
 let disposed = false
 let qrLoader = null
-const loadQrCode = () => (qrLoader ||= import('qrcode').then((mod) => mod.default || mod).catch((e) => { qrLoader = null; throw e }))
+const loadQrEncoder = () => (qrLoader ||= import('uqr').then((mod) => mod.encode || mod.default?.encode).catch((e) => { qrLoader = null; throw e }))
 async function draw() {
   if (!canvas.value || !props.value) return
   const gen = ++drawGeneration
   try {
-    const QRCode = await loadQrCode()
+    const encode = await loadQrEncoder()
     if (disposed || gen !== drawGeneration || !canvas.value) return
-    await QRCode.toCanvas(canvas.value, props.value, { width: Math.max(120, Math.min(400, props.size)), margin: 4, errorCorrectionLevel: 'M', color: { dark: '#071321', light: '#ffffff' } })
+    renderQrToCanvas(canvas.value, props.value, encode, { width: props.size, margin: 4, ecc: 'M', dark: '#071321', light: '#ffffff' })
     if (!disposed && gen === drawGeneration) error.value = false
   } catch {
     if (!disposed && gen === drawGeneration) error.value = true

@@ -40,8 +40,11 @@ export function createVpsDatabaseStores(database) {
 
 export function createVpsDatabase(connectionString, { onError } = {}) {
   // The production identity never uses the PostgreSQL owner/admin password.
+  // Reject raw or percent-encoded NUL bytes and line breaks before pg-protocol serialization.
   let url
-  try { url = new URL(connectionString) } catch { /* Report the name of the invalid setting only. */ }
+  if (typeof connectionString === 'string' && !/[\0\r\n]|%00/.test(connectionString)) {
+    try { url = new URL(connectionString) } catch { /* Report the name of the invalid setting only. */ }
+  }
   if (!url || !['postgres:', 'postgresql:'].includes(url.protocol) ||
     url.username !== 'weshirt_app' || !url.password || !url.hostname || url.pathname.length < 2 || url.hash) {
     throw new Error('database_url_invalid')

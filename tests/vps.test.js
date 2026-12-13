@@ -61,6 +61,10 @@ test('VPS adapter reuses the PostgreSQL protocol for batches, chunks and CAS', a
   assert.equal(await atomicStore.compareAndSet(atomicKey, current.version, { value: 5 }, { expiresAt }), false)
   assert.equal((await atomicStore.get(atomicKey)).value.value, 4)
   assert.throws(() => createVpsDatabase('postgres://postgres:fixture@localhost/db'), /database_url_invalid/)
+  assert.throws(() => createVpsDatabase('postgres://weshirt_app:fixture@localhost/db%00search_path=public'), /database_url_invalid/)
+  assert.throws(() => createVpsDatabase('postgres://weshirt_app:fixture@localhost/db?options=ok\0bad'), /database_url_invalid/)
+  assert.throws(() => createVpsDatabase('postgres://weshirt_app:fixture@localhost/db?application_name=a%00b'), /database_url_invalid/)
+  assert.throws(() => createVpsDatabase('postgres://weshirt_app:fixture@localhost/db?application_name=a\nb'), /database_url_invalid/)
 })
 
 test('scheduler takes one database lock, skips competitors and waits for work when stopped', async () => {
