@@ -2,8 +2,10 @@ import assert from 'node:assert/strict'
 import { EventEmitter, once } from 'node:events'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { request } from 'node:http'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import test, { before, after } from 'node:test'
 import { PGlite } from '@electric-sql/pglite'
 import WebSocket from 'ws'
@@ -39,6 +41,13 @@ before(async () => {
   await verifyVpsDatabase(database, storage)
 })
 after(async () => { await database?.close() })
+
+test('pgpass uses the first matching entry even when a wildcard follows in the same chunk', async () => {
+  const { getPassword } = createRequire(import.meta.resolve('pg'))('pgpass/lib/helper.js')
+  const input = Readable.from([Buffer.from('db.example:5432:laundry:app:first\r\n*:*:*:*:fallback\r\n')])
+  const connection = { host: 'db.example', port: 5432, database: 'laundry', user: 'app' }
+  assert.equal(await new Promise(resolve => getPassword(connection, input, resolve)), 'first')
+})
 
 test('VPS adapter reuses the PostgreSQL protocol for batches, chunks and CAS', async () => {
   const { store, atomicStore } = storage

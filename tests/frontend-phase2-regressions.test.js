@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { ref, nextTick } from 'vue'
 import { parse, compileScript, compileTemplate } from '@vue/compiler-sfc'
+import jsQR from 'jsqr'
 import { createSingleFlight } from '../frontend/src/loginFlow.js'
 import { sanitizeLinkElement } from '../frontend/src/safeMarkdown.js'
 
@@ -171,6 +172,24 @@ test('api.js survives restricted storage, preserves token on transient 503 reaut
   assert.equal(store.has('ws_token'), false)
   assert.equal(store.has('ws_device'), false)
   void hanging
+})
+
+test('QRCode renders an invitation that the scanner decodes unchanged', async () => {
+  const source = await read('../frontend/src/components/QRCode.vue')
+  const script = strip(parse(source).descriptor.scriptSetup.content)
+  const value = 'https://example.org/#/social?ticket=invite_123-456'
+  const bindings = { ref, defineProps: () => ({ value, size: 224 }), watch() {}, onMounted() {}, onUnmounted() {} }
+  const qr = new Function(...Object.keys(bindings), script + '\nreturn { canvas, draw, error }')(...Object.values(bindings))
+  let image
+  const context = {
+    createImageData: (width, height) => ({ width, height, data: new Uint8ClampedArray(width * height * 4) }),
+    putImageData(data) { image = data },
+  }
+  qr.canvas.value = { getContext: () => context }
+  await qr.draw()
+  assert.equal(qr.error.value, false)
+  assert.deepEqual([...image.data.slice(0, 4)], [255, 255, 255, 255])
+  assert.equal(jsQR(image.data, image.width, image.height)?.data, value)
 })
 
 test('QRScanner loads decoder before camera request (no track leak on decoder failure) and stops tracks on unmount', async () => {
