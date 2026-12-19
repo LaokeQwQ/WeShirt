@@ -24,14 +24,14 @@
     "test:admin": "node --test tests/admin.test.js tests/admin-security.test.js"
   },
   "dependencies": {
-    "@hono/node-server": "^2.1.11",
+    "@hono/node-server": "^2.1.13",
     "dompurify": "^3.5.1",
-    "hono": "^5.0.1",
+    "hono": "^5.0.3",
     "jsqr": "^1.4.0",
-    "marked": "^18.4.1",
+    "lean-qr": "^2.7.4",
+    "marked": "^18.4.2",
     "pg": "^8.23.1",
     "pinia": "^4.1.0",
-    "qrcode": "^1.5.4",
     "three": "^0.187.0",
     "vant": "^4.10.2",
     "vue": "^3.5.47",
@@ -43,6 +43,10 @@
     "@vitejs/plugin-vue": "^6.1.1",
     "concurrently": "^10.1.0",
     "esbuild": "^0.28.2",
-    "vite": "^8.4.2"
+    "vite": "^8.4.4"
+  },
+  "overrides": {
+    "pgpass@1.0.5": "1.0.6",
+    "yargs@18.2.0": "18.2.1"
   }
 }
